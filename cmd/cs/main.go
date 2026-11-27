@@ -21,6 +21,7 @@ const helpText = `usage: cs <command>
   cs resume [session] [-a account] [--compact] [--force] [-- claude flags]
   cs switch <session> <account> [--compact] [--yes] [--force]
   cs project set <key> <value> | show
+  cs coord peers|claim|release|note|notes|reserve|overview   (see cs coord help)
   cs version
 `
 
@@ -62,6 +63,8 @@ func dispatch(args []string) int {
 			return cmdSwitch(p, args[1:])
 		case "project":
 			return cmdProject(p, args[1:])
+		case "coord":
+			return cmdCoord(p, args[1:])
 		}
 	}
 	fmt.Fprint(os.Stderr, helpText)

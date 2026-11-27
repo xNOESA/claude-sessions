@@ -556,7 +556,7 @@ func (w *wrapper) build(acct accounts.Account, args []string) *exec.Cmd {
 	for _, kv := range r.Environ {
 		k, _, _ := strings.Cut(kv, "=")
 		drop := false
-		for _, s := range append([]string{"CS_SESSION", "CS_PROFILE", "CS_USER_STATUSLINE", "CS_HOME", "CS_CLAUDE_DIR", "CS_BIN"}, StrippedEnv...) {
+		for _, s := range append([]string{"CS_SESSION", "CS_SESSION_ID", "CS_PROFILE", "CS_USER_STATUSLINE", "CS_HOME", "CS_CLAUDE_DIR", "CS_BIN"}, StrippedEnv...) {
 			if k == s {
 				drop = true
 			}
@@ -568,6 +568,7 @@ func (w *wrapper) build(acct accounts.Account, args []string) *exec.Cmd {
 	env = accounts.Environ(r.P, acct, env)
 	env = append(env,
 		"CS_SESSION=1",
+		"CS_SESSION_ID="+w.id,
 		"CS_PROFILE="+acct.Name,
 		"CS_HOME="+r.P.Home,
 		"CS_CLAUDE_DIR="+r.P.ClaudeDir,

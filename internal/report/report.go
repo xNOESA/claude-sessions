@@ -11,25 +11,33 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"claude-sessions/internal/accounts"
+	"claude-sessions/internal/coord"
 	"claude-sessions/internal/paths"
 	"claude-sessions/internal/store"
 	"claude-sessions/internal/transcript"
 )
 
-// hookEvents maps Claude Code hook names to `cs report` events.
-var hookEvents = [][2]string{
-	{"SessionStart", "session-start"},
-	{"UserPromptSubmit", "prompt"},
-	{"Stop", "stop"},
-	{"Notification", "notification"},
-	{"SessionEnd", "session-end"},
-	{"TaskCreated", "tasks"},
-	{"TaskCompleted", "tasks"},
+// editTools are the tools that change files, for the coordination hooks.
+const editTools = "Edit|Write|MultiEdit|NotebookEdit"
+
+// hookEvents maps Claude Code hook names (and a tool matcher) to `cs
+// report` events.
+var hookEvents = []struct{ hook, matcher, event string }{
+	{"SessionStart", "", "session-start"},
+	{"UserPromptSubmit", "", "prompt"},
+	{"Stop", "", "stop"},
+	{"Notification", "", "notification"},
+	{"SessionEnd", "", "session-end"},
+	{"TaskCreated", "", "tasks"},
+	{"TaskCompleted", "", "tasks"},
+	{"PreToolUse", editTools, "editing"},
+	{"PostToolUse", editTools, "edited"},
 }
 
 // ShellQuote quotes s as one POSIX shell word.
@@ -45,12 +53,13 @@ func InjectedSettings(csBin string) []byte {
 		Command string `json:"command"`
 	}
 	type matcher struct {
-		Hooks []hook `json:"hooks"`
+		Matcher string `json:"matcher,omitempty"`
+		Hooks   []hook `json:"hooks"`
 	}
 	bin := ShellQuote(csBin)
 	hooks := map[string][]matcher{}
 	for _, e := range hookEvents {
-		hooks[e[0]] = []matcher{{Hooks: []hook{{Type: "command", Command: bin + " report " + e[1]}}}}
+		hooks[e.hook] = append(hooks[e.hook], matcher{Matcher: e.matcher, Hooks: []hook{{Type: "command", Command: bin + " report " + e.event}}})
 	}
 	b, _ := json.MarshalIndent(map[string]any{
 		"hooks":      hooks,
@@ -76,6 +85,11 @@ type input struct {
 	SessionName    string `json:"session_name"`
 	TranscriptPath string `json:"transcript_path"`
 	Cwd            string `json:"cwd"`
+	ToolName       string `json:"tool_name"`
+	ToolInput      struct {
+		FilePath     string `json:"file_path"`
+		NotebookPath string `json:"notebook_path"`
+	} `json:"tool_input"`
 	// NotificationType distinguishes "waiting for your input" reminders
 	// (idle_prompt) from prompts that block the session.
 	NotificationType string `json:"notification_type"`
@@ -137,6 +151,10 @@ func Handle(p paths.Paths, event string, stdin io.Reader, stdout io.Writer, gete
 		chainOrPrint(p, raw, stdout, getenv, line)
 		return
 	}
+	if event == "editing" || event == "edited" {
+		fileEvent(p, event, in, stdout)
+		return
+	}
 
 	var signalPID int
 	err := store.UpdateSession(p, in.SessionID, func(s *store.Session) {
@@ -171,6 +189,74 @@ func Handle(p paths.Paths, event string, stdin io.Reader, stdout io.Writer, gete
 	if signalPID > 0 {
 		// Tell the wrapper the turn is over so a pending switch can go ahead.
 		_ = syscall.Kill(signalPID, syscall.SIGUSR1)
+	}
+	if event == "session-start" || event == "prompt" {
+		tellPeers(p, event, in, stdout)
+	}
+}
+
+// tellPeers adds the other sessions in this repository to the session's
+// context (plain stdout on these two hooks): always at the start, and on a
+// prompt only when something changed since the session was last told.
+func tellPeers(p paths.Paths, event string, in input, stdout io.Writer) {
+	loc, ok := coord.Locate(in.Cwd)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	digest := coord.Digest(p, loc.Repo, in.SessionID, now)
+	told := coord.LoadRecord(p, in.SessionID).Told
+	if event == "prompt" && digest == told {
+		return
+	}
+	summary := coord.Summary(p, loc.Repo, in.SessionID, now)
+	if event == "prompt" && summary == "" && told == "" {
+		return
+	}
+	_ = coord.UpdateRecord(p, in.SessionID, func(r *coord.Record) { r.Told = digest })
+	switch {
+	case event == "session-start" && summary == "":
+		fmt.Fprintf(stdout, "cs: no other live session is working in this repository (%s) now. %s\n", loc.Name(), coord.Help)
+	case event == "session-start":
+		fmt.Fprintf(stdout, "cs: %s%s\n", summary, coord.Help)
+	case summary == "":
+		fmt.Fprintln(stdout, "cs: the other sessions in this repository have stopped or moved on.")
+	default:
+		fmt.Fprintf(stdout, "cs: update on other sessions. %s", summary)
+	}
+}
+
+// fileEvent handles the edit hooks: before an edit, warn when another live
+// session is working on the same file; after it, record the edit.
+func fileEvent(p paths.Paths, event string, in input, stdout io.Writer) {
+	f := in.ToolInput.FilePath
+	if f == "" {
+		f = in.ToolInput.NotebookPath
+	}
+	if f == "" {
+		return
+	}
+	if !filepath.IsAbs(f) && in.Cwd != "" {
+		f = filepath.Join(in.Cwd, f)
+	}
+	loc, ok := coord.Locate(f)
+	if !ok || loc.Rel == "" {
+		return
+	}
+	now := time.Now()
+	if event == "edited" {
+		if err := coord.NoteEdit(p, in.SessionID, loc, now); err != nil {
+			store.Logf(p, "report edited: %v", err)
+		}
+		return
+	}
+	if w := coord.Warning(coord.Touching(p, loc, in.SessionID, now), loc, now); w != "" {
+		// No permissionDecision: the user's own permission rules still decide.
+		b, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]any{
+			"hookEventName":     "PreToolUse",
+			"additionalContext": w,
+		}})
+		fmt.Fprintln(stdout, string(b))
 	}
 }
 

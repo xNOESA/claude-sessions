@@ -200,6 +200,9 @@ func ReadJSON(path string, v any) error {
 }
 
 // withFileLock runs fn while holding an exclusive flock on path+".lk".
+// WithFileLock runs fn holding an exclusive lock on path+".lk".
+func WithFileLock(path string, fn func() error) error { return withFileLock(path, fn) }
+
 func withFileLock(path string, fn func() error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
