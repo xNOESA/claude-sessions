@@ -158,6 +158,36 @@ figures through the status line is checked every 30 minutes instead, for its
 per-model and extra-usage figures, and only one check per account runs at a
 time even when Central and a dashboard both ask.
 
+## Sessions working in the same repository
+
+Sessions started by `cs` know about each other when they work in the same
+repository, whichever account they run under. A repository is its git
+clone, so every worktree of it counts, and a file is the same file on any
+branch.
+
+- **At the start** a session is told which other live sessions are in the
+  repository, what each has edited in the last 12 hours (branch and
+  worktree), their claims, and the last day's notes. A later prompt repeats
+  this only when something changed.
+- **Before an edit** to a file another live session edited or claimed, the
+  session is told who, where and when. It is a note in Claude's context, not
+  a block, and your permission settings still decide as usual.
+- **`cs coord`**, from inside a session, for what the hooks cannot infer:
+
+  | Command | What it does |
+  | --- | --- |
+  | `cs coord peers` | Who else is working here and on what. |
+  | `cs coord claim <path>... -m "why"` | Mark paths you are about to change; others are warned before editing them. |
+  | `cs coord release [path...]` | Drop your claims. Claims of a session that stops are dropped too. |
+  | `cs coord note "text"` | Leave a note; the others see it on their next prompt. |
+  | `cs coord reserve <name>` | Take a name once, such as the next ADR number. Anyone after you is refused. |
+  | `cs coord overview --json` | Every repository with live sessions, their files and the overlaps, for dashboards. |
+
+All of this is kept in `~/.claude-sessions/state/coord/`. Edits are
+recorded by a hook after each Edit, Write, MultiEdit or NotebookEdit; files
+changed another way (a script, `git checkout`) are not seen. Sessions on
+other machines are not seen either.
+
 ## Per-project settings
 
 All optional, stored in `~/.claude-sessions/projects.json`, nothing is added
