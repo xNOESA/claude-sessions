@@ -201,3 +201,86 @@ func TestRefreshKeepsStatusLineReadingWhenProbeHasNoLimits(t *testing.T) {
 		}
 	}
 }
+
+func (w *world) logHas(prefix string) int {
+	b, _ := os.ReadFile(w.log)
+	n := 0
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// The probe must not cut claude off while it finishes start-up work after
+// answering: that is when it saves its config and any refreshed login.
+func TestFetchLetsClaudeFinishAfterAnswering(t *testing.T) {
+	w := newWorld(t)
+	t.Setenv("FAKE_USAGE_LINGER", "0.6")
+	a, _ := accounts.Get(w.p, "default")
+	if _, err := Fetch(w.p, a); err != nil {
+		t.Fatal(err)
+	}
+	if w.logHas("SAVED|") != 1 {
+		t.Error("the probe stopped claude before it finished")
+	}
+}
+
+// A claude that does not exit is asked to (SIGTERM), not killed outright.
+func TestFetchStopsALingeringClaudeWithSIGTERM(t *testing.T) {
+	w := newWorld(t)
+	t.Setenv("FAKE_USAGE_STAY", "1")
+	oldExit, oldTerm := exitWait, termWait
+	exitWait, termWait = 300*time.Millisecond, 3*time.Second
+	defer func() { exitWait, termWait = oldExit, oldTerm }()
+	a, _ := accounts.Get(w.p, "default")
+	start := time.Now()
+	u, err := Fetch(w.p, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Plan != "max" {
+		t.Errorf("answer lost: %+v", u)
+	}
+	if w.logHas("TERM|") != 1 {
+		t.Error("claude was not sent SIGTERM")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("took %v; SIGTERM should end it quickly", d)
+	}
+}
+
+func TestLiveAccountsAreProbedLessOften(t *testing.T) {
+	now := time.Now()
+	tried := now.Add(-10 * time.Minute)
+	idle := store.Usage{TriedAt: tried, SeenAt: tried}
+	live := store.Usage{TriedAt: tried, SeenAt: now.Add(-time.Minute)}
+	if !due(idle, true, now, MaxAge) {
+		t.Error("an idle account 10 minutes after its probe should be due")
+	}
+	if due(live, true, now, MaxAge) {
+		t.Error("an account with a running session was probed again after 10 minutes")
+	}
+	live.TriedAt = now.Add(-LiveMaxAge)
+	if !due(live, true, now, MaxAge) {
+		t.Error("an account with a running session was never probed again")
+	}
+	if !due(store.Usage{}, false, now, MaxAge) {
+		t.Error("a new account was not probed")
+	}
+}
+
+func TestRefreshSkipsAnAccountAnotherProcessIsProbing(t *testing.T) {
+	w := newWorld(t)
+	a, _ := accounts.Get(w.p, "default")
+	release, err := lockProbe(w.p, accounts.ResolveIdentity(a.ConfigDir).Key(a.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	RefreshStale(w.p, time.Now(), MaxAge)
+	if n := len(w.probes()); n != 0 {
+		t.Errorf("probed %d times while another process held the lock", n)
+	}
+}

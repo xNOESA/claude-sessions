@@ -6,12 +6,13 @@ package usage
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,8 +25,40 @@ import (
 
 var timeout = 20 * time.Second
 
+// After answering, claude finishes its start-up work (saving its config and,
+// when due, a refreshed login) and exits by itself, about a second later.
+// Killing it before then can leave the account's saved login out of date:
+// the server has already replaced the refresh token claude was about to
+// save, and the next session to use the old one is told to log in again.
+// So the probe waits for that exit, asks politely if it does not come, and
+// forces only as a last resort.
+var (
+	exitWait = 10 * time.Second // for claude to exit on its own
+	termWait = 3 * time.Second  // after SIGTERM, before SIGKILL
+)
+
 // MaxAge is how old a probe may be before the dashboard asks again.
 const MaxAge = 5 * time.Minute
+
+// LiveMaxAge replaces MaxAge for an account whose sessions are reporting
+// through the status line. Those reports already carry the 5-hour and weekly
+// windows, so a probe adds only the per-model and extra-usage figures, and
+// each probe is one more claude process sharing the account's login with
+// the running sessions.
+const LiveMaxAge = 30 * time.Minute
+
+// due reports whether an account should be probed now.
+func due(prev store.Usage, had bool, now time.Time, maxAge time.Duration) bool {
+	if !had || prev.TriedAt.IsZero() {
+		return true
+	}
+	age := now.Sub(prev.TriedAt)
+	if age < maxAge {
+		return false
+	}
+	live := prev.SeenAt.After(prev.TriedAt) && now.Sub(prev.SeenAt) < maxAge
+	return !live || age >= LiveMaxAge
+}
 
 const requestID = "cs-usage"
 
@@ -73,9 +106,7 @@ type answer struct {
 func Fetch(p paths.Paths, a accounts.Account) (store.Usage, error) {
 	u := store.Usage{Identity: accounts.ResolveIdentity(a.ConfigDir), Profile: a.Name}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, p.ClaudeBin,
+	cmd := exec.Command(p.ClaudeBin,
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 		"--no-session-persistence", "--settings", `{"disableAllHooks":true}`)
 	cmd.Env = accounts.Environ(p, a, os.Environ())
@@ -84,12 +115,9 @@ func Fetch(p paths.Paths, a accounts.Account) (store.Usage, error) {
 		cmd.Dir = p.Home
 	}
 	cmd.Stdin = strings.NewReader(`{"type":"control_request","request_id":"` + requestID + `","request":{"subtype":"get_usage","skip_behaviors":true}}` + "\n")
-	cmd.WaitDelay = 500 * time.Millisecond
-	// Its own process group, so a timeout also stops anything claude started
+	// Its own process group, so stopping it also stops anything claude started
 	// (which would otherwise hold the output pipe open).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	killGroup := func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.Cancel = killGroup
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return u, err
@@ -101,17 +129,40 @@ func Fetch(p paths.Paths, a accounts.Account) (store.Usage, error) {
 		return u, err
 	}
 	pw.Close()
-	stop := context.AfterFunc(ctx, func() { pr.Close() }) // unblock the reader on timeout
-	ans, perr := readAnswer(pr)
-	stop()
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	type result struct {
+		ans answer
+		err error
+	}
+	answered := make(chan result, 1)
+	go func() {
+		a, err := readAnswer(pr)
+		answered <- result{a, err}
+		// Keep reading until claude exits: closing the pipe under it would
+		// break its next write and could end it partway through saving.
+		io.Copy(io.Discard, pr)
+	}()
+
+	var res result
+	timedOut := false
+	select {
+	case res = <-answered:
+	case <-time.After(timeout):
+		timedOut = true
+	}
+	wait := exitWait
+	if timedOut {
+		wait = 0 // it is stuck; no point waiting for it to finish
+	}
+	werr := endGently(cmd.Process.Pid, exited, wait)
 	pr.Close()
-	// We have what we came for (or gave up); do not wait for claude to wind down.
-	_ = killGroup()
-	werr := cmd.Wait()
+	if timedOut {
+		return u, errors.New("claude did not answer the usage request in time")
+	}
+	ans, perr := res.ans, res.err
 	if perr != nil {
-		if ctx.Err() != nil {
-			return u, errors.New("claude did not answer the usage request in time")
-		}
 		if werr != nil {
 			return u, fmt.Errorf("%v (%v)", perr, werr)
 		}
@@ -158,6 +209,46 @@ func Fetch(p paths.Paths, a accounts.Account) (store.Usage, error) {
 		}
 	}
 	return u, nil
+}
+
+// lockProbe takes the account's probe lock without waiting. It fails if
+// another process is probing the account.
+func lockProbe(p paths.Paths, key string) (func(), error) {
+	if err := os.MkdirAll(p.UsageDir(), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(p.UsageDir(), key+".probe.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
+// endGently waits up to wait for the probe's claude to exit, then sends its
+// process group SIGTERM, then SIGKILL, and returns the exit status. Whatever
+// claude left running in its group is stopped either way.
+func endGently(pgid int, exited <-chan error, wait time.Duration) error {
+	select {
+	case err := <-exited:
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		return err
+	case <-time.After(wait):
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	select {
+	case err := <-exited:
+		return err
+	case <-time.After(termWait):
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	return <-exited
 }
 
 func hasScoped(list []store.ScopedWindow, name string) bool {
@@ -209,12 +300,19 @@ func RefreshStale(p paths.Paths, now time.Time, maxAge time.Duration) {
 	for _, a := range accounts.List(p) {
 		key := accounts.ResolveIdentity(a.ConfigDir).Key(a.Name)
 		prev, had := stored[key]
-		if had && !prev.TriedAt.IsZero() && now.Sub(prev.TriedAt) < maxAge {
+		if !due(prev, had, now, maxAge) {
 			continue
 		}
 		wg.Add(1)
 		go func(a accounts.Account, prev store.Usage, had bool) {
 			defer wg.Done()
+			// One probe per account at a time, across processes (Central
+			// and a dashboard may both be refreshing).
+			release, err := lockProbe(p, key)
+			if err != nil {
+				return
+			}
+			defer release()
 			fresh, err := Fetch(p, a)
 			merged := fresh
 			if had {

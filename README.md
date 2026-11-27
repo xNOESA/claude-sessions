@@ -150,6 +150,14 @@ sends its `get_usage` request. That makes no model call and costs nothing,
 and it works for accounts with no session running. `cs` still never touches
 a login. `cs status --no-refresh` skips the check and shows what is stored.
 
+That `claude` is left to exit by itself after it answers (about a second;
+SIGTERM after ten, SIGKILL only if that fails), because it may be saving a
+refreshed login on the way out, and cutting it off then signs the account
+out. An account whose running sessions are already reporting 5h and week
+figures through the status line is checked every 30 minutes instead, for its
+per-model and extra-usage figures, and only one check per account runs at a
+time even when Central and a dashboard both ask.
+
 ## Per-project settings
 
 All optional, stored in `~/.claude-sessions/projects.json`, nothing is added

@@ -8,6 +8,11 @@
 #   <config dir>/failstart  -> launch exits 1 at once
 #   <config dir>/usage.json -> body of the get_usage answer
 #   FAKE_USAGE_HANG         usage probe never answers
+#   FAKE_USAGE_LINGER       seconds the probe keeps working after answering,
+#                           then appends SAVED to FAKE_LOG (like claude saving
+#                           its config on the way out)
+#   FAKE_USAGE_STAY         probe never exits after answering; appends TERM
+#                           to FAKE_LOG when it gets SIGTERM
 #   FAKE_COMPACT_EXIT       exit code of a headless (-p) run
 cfg="${CLAUDE_CONFIG_DIR:-$CS_CLAUDE_DIR}"
 if [ "$1" = auth ]; then
@@ -28,6 +33,14 @@ case " $* " in *" --input-format "*)
   if [ -e "$cfg/usage.json" ]; then body=$(cat "$cfg/usage.json"); else body='{"subscription_type":null,"rate_limits_available":false,"rate_limits":null}'; fi
   echo '{"type":"system","subtype":"init"}'
   printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$rid" "$body"
+  if [ -n "$FAKE_USAGE_LINGER" ]; then
+    sleep "$FAKE_USAGE_LINGER"
+    echo "SAVED|CONFIG=$CLAUDE_CONFIG_DIR" >> "${FAKE_LOG:-/dev/null}"
+  fi
+  if [ -n "$FAKE_USAGE_STAY" ]; then
+    trap 'echo "TERM|CONFIG=$CLAUDE_CONFIG_DIR" >> "${FAKE_LOG:-/dev/null}"; exit 0' TERM
+    while :; do sleep 0.1; done
+  fi
   exit 0 ;;
 esac
 # Headless run: `claude -p --resume <id>` with a slash command on stdin, as cs
