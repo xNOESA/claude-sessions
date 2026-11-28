@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,7 +213,8 @@ func TestHandleNeverFails(t *testing.T) {
 func TestInjectedSettingsShape(t *testing.T) {
 	var d struct {
 		Hooks map[string][]struct {
-			Hooks []struct{ Type, Command string }
+			Matcher string
+			Hooks   []struct{ Type, Command string }
 		}
 		StatusLine struct{ Type, Command string }
 	}
@@ -222,6 +224,7 @@ func TestInjectedSettingsShape(t *testing.T) {
 	want := map[string]string{
 		"SessionStart": "session-start", "UserPromptSubmit": "prompt", "Stop": "stop", "Notification": "notification",
 		"SessionEnd": "session-end", "TaskCreated": "tasks", "TaskCompleted": "tasks",
+		"PreToolUse": "editing", "PostToolUse": "edited",
 	}
 	if len(d.Hooks) != len(want) {
 		t.Errorf("hook events = %d, want %d", len(d.Hooks), len(want))
@@ -230,6 +233,11 @@ func TestInjectedSettingsShape(t *testing.T) {
 		h := d.Hooks[ev]
 		if len(h) != 1 || len(h[0].Hooks) != 1 || h[0].Hooks[0].Type != "command" || h[0].Hooks[0].Command != `'/opt/my tools/cs' report `+arg {
 			t.Errorf("%s hook = %+v", ev, h)
+		}
+	}
+	for _, ev := range []string{"PreToolUse", "PostToolUse"} {
+		if h := d.Hooks[ev]; len(h) != 1 || h[0].Matcher != "Edit|Write|MultiEdit|NotebookEdit" {
+			t.Errorf("%s matcher = %+v", ev, h)
 		}
 	}
 	if d.StatusLine.Type != "command" || d.StatusLine.Command != `'/opt/my tools/cs' report statusline` {
@@ -274,5 +282,97 @@ func TestReloginInsideSessionStartsNewAccountSpan(t *testing.T) {
 	handle(p, "statusline", statusInput(""), e)
 	if s := session(t, p); len(s.Spans) != 2 || s.Spans[1].Key != "org2_acc2" {
 		t.Errorf("spans = %+v", s.Spans)
+	}
+}
+
+func gitRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	d, _ := filepath.EvalSymlinks(t.TempDir())
+	dir := filepath.Join(d, "proj")
+	os.MkdirAll(dir, 0o755)
+	cmd := exec.Command("git", "init", "-q", "-b", "main")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	return dir
+}
+
+func toolInput(session, cwd, file string) string {
+	b, _ := json.Marshal(map[string]any{"session_id": session, "cwd": cwd, "tool_name": "Edit",
+		"tool_input": map[string]string{"file_path": file}})
+	return string(b)
+}
+
+func TestCoordinationHooks(t *testing.T) {
+	p, _, e := setup(t)
+	dir := gitRepo(t)
+	const peer = "99999999-2222-4333-8444-555555555555"
+	store.UpdateSession(p, peer, func(s *store.Session) {
+		s.Managed, s.Name, s.Cwd = true, "billing work", dir
+		s.Identity.Email = "bo@other.org"
+	})
+	release, err := store.AcquireLock(p, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	start := func() string {
+		b, _ := json.Marshal(map[string]string{"session_id": sid, "cwd": dir})
+		return handle(p, "session-start", string(b), e)
+	}
+	if out := start(); !strings.Contains(out, `"billing work" (bo@other.org): no edits here yet`) || !strings.Contains(out, "cs coord claim") {
+		t.Errorf("session start said:\n%s", out)
+	}
+
+	// The peer edits a file; nothing is printed for a recorded edit.
+	file := filepath.Join(dir, "api", "routes.go")
+	if out := handle(p, "edited", toolInput(peer, dir, file), e); out != "" {
+		t.Errorf("edited printed %q", out)
+	}
+	// Before this session edits the same file, it is told.
+	out := handle(p, "editing", toolInput(sid, dir, file), e)
+	var d struct {
+		HookSpecificOutput struct {
+			HookEventName, AdditionalContext string
+			PermissionDecision               *string
+		}
+	}
+	if err := json.Unmarshal([]byte(out), &d); err != nil {
+		t.Fatalf("editing printed %q: %v", out, err)
+	}
+	h := d.HookSpecificOutput
+	if h.HookEventName != "PreToolUse" || !strings.Contains(h.AdditionalContext, "api/routes.go") || !strings.Contains(h.AdditionalContext, `"billing work"`) {
+		t.Errorf("warning = %+v", h)
+	}
+	if h.PermissionDecision != nil {
+		t.Error("the warning must not take a permission decision")
+	}
+	// A file nobody else touched: silence.
+	if out := handle(p, "editing", toolInput(sid, dir, filepath.Join(dir, "README.md")), e); out != "" {
+		t.Errorf("editing an untouched file printed %q", out)
+	}
+	// The next prompt carries the change once, then stays quiet.
+	b, _ := json.Marshal(map[string]string{"session_id": sid, "cwd": dir})
+	if out := handle(p, "prompt", string(b), e); !strings.Contains(out, "update on other sessions") || !strings.Contains(out, "api/routes.go") {
+		t.Errorf("first prompt after the edit said %q", out)
+	}
+	if out := handle(p, "prompt", string(b), e); out != "" {
+		t.Errorf("unchanged peers were repeated: %q", out)
+	}
+}
+
+func TestCoordinationOutsideARepositoryIsSilent(t *testing.T) {
+	p, _, e := setup(t)
+	b, _ := json.Marshal(map[string]string{"session_id": sid, "cwd": t.TempDir()})
+	if out := handle(p, "session-start", string(b), e); out != "" {
+		t.Errorf("session start outside a repository printed %q", out)
+	}
+	if out := handle(p, "editing", toolInput(sid, t.TempDir(), "/tmp/x.txt"), e); out != "" {
+		t.Errorf("editing outside a repository printed %q", out)
 	}
 }

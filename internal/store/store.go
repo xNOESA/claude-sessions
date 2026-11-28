@@ -83,6 +83,7 @@ type Session struct {
 	Tasks                                      TaskProgress
 	SwitchTo                                   string
 	SwitchForce                                bool
+	SwitchCompact                              bool // summarise under the old account before the switch
 	// Spans records which account the session ran under from when, so its
 	// usage can be attributed after it moves between accounts.
 	Spans []AccountSpan `json:",omitempty"`
@@ -199,6 +200,9 @@ func ReadJSON(path string, v any) error {
 }
 
 // withFileLock runs fn while holding an exclusive flock on path+".lk".
+// WithFileLock runs fn holding an exclusive lock on path+".lk".
+func WithFileLock(path string, fn func() error) error { return withFileLock(path, fn) }
+
 func withFileLock(path string, fn func() error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err

@@ -52,6 +52,7 @@ func (p Paths) AccountDir(name string) string {
 func (p Paths) SessionsDir() string { return filepath.Join(p.StateDir(), "sessions") }
 func (p Paths) UsageDir() string    { return filepath.Join(p.StateDir(), "accounts") }
 func (p Paths) PlansDir() string    { return filepath.Join(p.StateDir(), "plans") }
+func (p Paths) CoordDir() string    { return filepath.Join(p.StateDir(), "coord") }
 
 func (p Paths) SessionFile(id string) string { return filepath.Join(p.SessionsDir(), id+".json") }
 func (p Paths) UsageFile(key string) string  { return filepath.Join(p.UsageDir(), key+".json") }
