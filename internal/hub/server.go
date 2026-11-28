@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,9 @@ import (
 	"claude-sessions/internal/coord"
 	"claude-sessions/internal/store"
 )
+
+// discoverEvery is how often Serve looks for another address.
+var discoverEvery = 10 * time.Second
 
 // maxBody bounds a request: a machine's snapshot is a few kilobytes.
 const maxBody = 1 << 20
@@ -89,19 +93,58 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-// Serve runs the hub on addr until ctx ends.
-func (s *Server) Serve(ctx context.Context, addr string) error {
-	srv := &http.Server{Addr: addr, Handler: s.Handler(),
+// Serve runs the hub on every address in addrs until ctx ends. When more is
+// not nil it is asked every 10 seconds for another address to listen on (a
+// Tailscale address that comes up after the hub started), and added is told
+// about each one the hub then listens on.
+func (s *Server) Serve(ctx context.Context, addrs []string, more func() string, added func(addr string)) error {
+	srv := &http.Server{Handler: s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		return srv.Shutdown(sctx)
+	listening := map[string]bool{}
+	listen := func(addr string) error {
+		l, err := net.Listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		listening[addr] = true
+		go func() {
+			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				select {
+				case errc <- err:
+				default:
+				}
+			}
+		}()
+		return nil
+	}
+	for _, a := range addrs {
+		if err := listen(a); err != nil {
+			_ = srv.Close()
+			return err
+		}
+	}
+	tick := time.NewTicker(discoverEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-errc:
+			_ = srv.Close()
+			return err
+		case <-ctx.Done():
+			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			return srv.Shutdown(sctx)
+		case <-tick.C:
+			if more == nil {
+				continue
+			}
+			if a := more(); a != "" && !listening[a] {
+				if err := listen(a); err == nil && added != nil {
+					added(a)
+				}
+			}
+		}
 	}
 }
 

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,5 +249,70 @@ func TestCheckURL(t *testing.T) {
 		if _, err := CheckURL(in); (err == nil) != ok {
 			t.Errorf("CheckURL(%q) err = %v", in, err)
 		}
+	}
+}
+
+func freeAddr(t *testing.T, network, host string) string {
+	t.Helper()
+	l, err := net.Listen(network, host+":0")
+	if err != nil {
+		t.Skipf("no %s loopback: %v", network, err)
+	}
+	a := l.Addr().String()
+	l.Close()
+	return a
+}
+
+// A Tailscale address that comes up after the hub started is added.
+func TestServeAddsAnAddressThatAppearsLater(t *testing.T) {
+	old := discoverEvery
+	discoverEvery = 50 * time.Millisecond
+	defer func() { discoverEvery = old }()
+	s, err := NewServer(filepath.Join(t.TempDir(), "hub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, later := freeAddr(t, "tcp4", "127.0.0.1"), freeAddr(t, "tcp6", "[::1]")
+	var up atomic.Bool
+	added := make(chan string, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Serve(ctx, []string{first}, func() string {
+			if up.Load() {
+				return later
+			}
+			return ""
+		}, func(a string) { added <- a })
+	}()
+	reach := func(addr string) error {
+		c := NewClient(Config{URL: "http://" + addr, Token: s.Token(), Machine: "m", Instance: "i"})
+		_, err := c.Machines(context.Background())
+		return err
+	}
+	for i := 0; i < 50 && reach(first) != nil; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := reach(first); err != nil {
+		t.Fatal(err)
+	}
+	if reach(later) == nil {
+		t.Fatal("listening on the later address before it was up")
+	}
+	up.Store(true)
+	select {
+	case a := <-added:
+		if a != later {
+			t.Errorf("added %q", a)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the later address was never added")
+	}
+	if err := reach(later); err != nil {
+		t.Errorf("later address: %v", err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Serve: %v", err)
 	}
 }

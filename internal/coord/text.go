@@ -28,7 +28,12 @@ func Where(e Edit) string {
 	if e.Branch != "" {
 		parts = append(parts, "branch "+e.Branch)
 	}
-	if w := worktreeLabel(e.Repo, e.Worktree); w != "" {
+	if e.Machine != "" {
+		// The session is already named with its machine ("ana@acme.com on studio").
+		if e.Place != "" {
+			parts = append(parts, e.Place)
+		}
+	} else if w := worktreeLabel(e.Repo, e.Worktree); w != "" {
 		parts = append(parts, w)
 	}
 	return strings.Join(parts, ", ")
@@ -69,7 +74,7 @@ func Summary(p paths.Paths, repo, self string, now time.Time) string {
 	if len(peers) > 0 {
 		fmt.Fprintf(&b, "Other live sessions in this repository (%s):\n", RepoName(repo))
 		for _, pr := range peers {
-			fmt.Fprintf(&b, "- %q (%s)", pr.Label(), pr.Who())
+			fmt.Fprintf(&b, "- %q (%s)", pr.Label(), pr.WhoWhere())
 			if len(pr.Edits) == 0 {
 				b.WriteString(": no edits here yet")
 			} else {
@@ -102,7 +107,11 @@ func Summary(p paths.Paths, repo, self string, now time.Time) string {
 			start = len(notes) - 5
 		}
 		for _, n := range notes[start:] {
-			fmt.Fprintf(&b, "- %s, %q: %s\n", Ago(now.Sub(n.At)), n.Name, n.Text)
+			name := fmt.Sprintf("%q", n.Name)
+			if n.Machine != "" {
+				name += " on " + n.Machine
+			}
+			fmt.Fprintf(&b, "- %s, %s: %s\n", Ago(now.Sub(n.At)), name, n.Text)
 		}
 	}
 	return b.String()
@@ -136,10 +145,10 @@ func Warning(hits []Hit, loc Loc, now time.Time) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "cs: %s is also being worked on by another live session:\n", loc.Rel)
 	for _, h := range hits {
-		fmt.Fprintf(&b, "- %q (%s)", h.Peer.Label(), h.Peer.Who())
+		fmt.Fprintf(&b, "- %q (%s)", h.Peer.Label(), h.Peer.WhoWhere())
 		if h.Edit != nil {
 			same := ""
-			if h.Edit.Worktree == loc.Worktree {
+			if h.Edit.Machine == "" && h.Edit.Worktree == loc.Worktree {
 				same = " IN THIS SAME WORKING COPY"
 			}
 			fmt.Fprintf(&b, " edited it %s (%s)%s", Ago(now.Sub(h.Edit.At)), Where(*h.Edit), same)

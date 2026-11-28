@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -19,9 +20,9 @@ import (
 const hubUsage = `usage: cs hub <command>   (sessions on several machines see each other)
 
   cs hub serve [--listen host:port] [--any-interface]
-        run the hub on this machine (leave it running). It listens on this
-        machine's Tailscale address when it has one, else 127.0.0.1, port 7478,
-        and prints the command that joins another machine to it.
+        run the hub on this machine (leave it running). It listens on
+        127.0.0.1:7478 and on this machine's Tailscale address as soon as it
+        has one, and prints the command that joins another machine to it.
   cs hub join <url> <token> [--machine name]
         join this machine to a hub; the name defaults to the host name
   cs hub status                         the hub, the last sync and the other machines
@@ -69,39 +70,63 @@ func hubServe(p paths.Paths, args []string) int {
 			return fail("usage: cs hub serve [--listen host:port] [--any-interface]")
 		}
 	}
-	note := ""
-	if listen == "" {
-		if ip := tailscaleIP(); ip != "" {
-			listen = net.JoinHostPort(ip, strconv.Itoa(hub.Port))
-		} else {
-			listen = net.JoinHostPort("127.0.0.1", strconv.Itoa(hub.Port))
-			note = "No Tailscale address found, so only this machine can reach the hub. Pass --listen <address>:7478 with an address the other machines can reach on a private network."
-		}
-	}
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		return fail("--listen takes host:port, e.g. 100.101.102.103:7478")
-	}
-	if ip := net.ParseIP(host); (host == "" || ip != nil && ip.IsUnspecified()) && !any {
-		return fail("refusing to listen on every interface; give one address (a Tailscale or other private one), or pass --any-interface if you mean it")
-	}
 	srv, err := hub.NewServer(p.HubDir() + "/server")
 	if err != nil {
 		return fail(err.Error())
 	}
-	url := "http://" + listen
+	port := strconv.Itoa(hub.Port)
+	loopback := net.JoinHostPort("127.0.0.1", port)
+	joinLine := func(addr string) {
+		fmt.Printf("%s Other machines join with:\n\n  cs hub join http://%s %s\n\n", time.Now().Format(time.RFC3339), addr, srv.Token())
+	}
+	var addrs []string
+	var more func() string
+	if listen != "" {
+		host, _, err := net.SplitHostPort(listen)
+		if err != nil {
+			return fail("--listen takes host:port, e.g. 100.101.102.103:7478")
+		}
+		if ip := net.ParseIP(host); (host == "" || ip != nil && ip.IsUnspecified()) && !any {
+			return fail("refusing to listen on every interface; give one address (a Tailscale or other private one), or pass --any-interface if you mean it")
+		}
+		addrs = []string{listen}
+	} else {
+		// This machine always reaches its hub on loopback; other machines on
+		// the Tailscale address, which may come up after the hub (at login,
+		// or once Tailscale is installed), so it keeps looking for one.
+		addrs = []string{loopback}
+		more = func() string {
+			if ip := tailscaleIP(); ip != "" {
+				return net.JoinHostPort(ip, port)
+			}
+			return ""
+		}
+		if a := more(); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
 	if _, joined := hub.LoadConfig(p); !joined {
-		if err := hub.SaveConfig(p, hub.Config{URL: url, Token: srv.Token(), Machine: hub.DefaultMachine()}); err == nil {
+		self := addrs[0]
+		if err := hub.SaveConfig(p, hub.Config{URL: "http://" + self, Token: srv.Token(), Machine: hub.DefaultMachine()}); err == nil {
 			fmt.Printf("This machine joined its own hub as %q.\n", hub.DefaultMachine())
 		}
 	}
-	fmt.Printf("Hub listening on %s. On each other machine, run:\n\n  cs hub join %s %s\n\n", listen, url, srv.Token())
-	if note != "" {
-		fmt.Println(note)
+	fmt.Printf("Hub listening on %s.\n", strings.Join(addrs, " and "))
+	switch {
+	case listen != "":
+		joinLine(listen)
+	case len(addrs) > 1:
+		joinLine(addrs[1])
+	default:
+		fmt.Println("No Tailscale address yet, so only this machine can reach the hub. It starts listening on one as soon as Tailscale is up, and prints the join command then.")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := srv.Serve(ctx, listen); err != nil && !errors.Is(err, context.Canceled) {
+	added := func(addr string) {
+		fmt.Printf("%s Tailscale is up: also listening on %s.\n", time.Now().Format(time.RFC3339), addr)
+		joinLine(addr)
+	}
+	if err := srv.Serve(ctx, addrs, more, added); err != nil && !errors.Is(err, context.Canceled) {
 		return fail(err.Error())
 	}
 	return 0
@@ -176,13 +201,13 @@ func hubStatus(p paths.Paths) int {
 	st := hub.LoadStatus(p)
 	switch {
 	case st.TriedAt.IsZero():
-		fmt.Println("Sync     not yet: it runs while a cs session runs here")
+		fmt.Println("Sync     not yet: it runs while a session started by this version of cs runs here")
 	case st.Error != "":
 		fmt.Printf("Sync     failing (%s): %s\n", coord.Ago(now.Sub(st.TriedAt)), st.Error)
 	default:
 		fmt.Printf("Sync     ok, %s", coord.Ago(now.Sub(st.OKAt)))
 		if !hub.Syncing(p) {
-			fmt.Print(" (no cs session is running here, so it is not syncing now)")
+			fmt.Print(" (nothing is keeping this machine in sync now: sessions keep it in sync, but only ones started by this version of cs; resume the others to include them)")
 		}
 		fmt.Println()
 	}

@@ -203,6 +203,9 @@ func tellPeers(p paths.Paths, event string, in input, stdout io.Writer) {
 	if !ok {
 		return
 	}
+	if event == "session-start" {
+		coord.RememberRepo(p, loc.Repo)
+	}
 	now := time.Now()
 	digest := coord.Digest(p, loc.Repo, in.SessionID, now)
 	told := coord.LoadRecord(p, in.SessionID).Told
