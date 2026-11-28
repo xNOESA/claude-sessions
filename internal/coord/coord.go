@@ -10,7 +10,8 @@
 // of a clone is the same repository and a file is the same file in all of
 // them (its path relative to the worktree). Everything lives in cs's state
 // directory, which sandboxed sessions may already write, and needs no
-// network, server or login.
+// network, server or login. Sessions on other machines arrive through the
+// hub package as a cached file (remote.go).
 package coord
 
 import (
@@ -128,6 +129,8 @@ func branch(gitdir string) string {
 type Edit struct {
 	Repo, Worktree, Branch, Rel string
 	At                          time.Time
+	Machine                     string `json:",omitempty"` // set for an edit on another machine
+	Place                       string `json:",omitempty"` // its worktree there, as a label
 }
 
 // Record is what coord keeps per session.
@@ -172,6 +175,7 @@ func UpdateRecord(p paths.Paths, id string, fn func(*Record)) error {
 
 // NoteEdit records that a session edited the file at loc.
 func NoteEdit(p paths.Paths, id string, loc Loc, at time.Time) error {
+	RememberRepo(p, loc.Repo)
 	return UpdateRecord(p, id, func(r *Record) {
 		kept := r.Edits[:0]
 		for _, e := range r.Edits {
@@ -208,6 +212,7 @@ func (c Claim) Matches(rel string) bool {
 type Note struct {
 	Session, Name, Repo, Text string
 	At                        time.Time
+	Machine                   string `json:",omitempty"` // set for a note left on another machine
 }
 
 func claimsFile(p paths.Paths) string { return filepath.Join(p.CoordDir(), "claims.json") }
@@ -305,7 +310,8 @@ func AddNote(p paths.Paths, n Note) error {
 	})
 }
 
-// Notes returns repo's notes newer than since, oldest first.
+// Notes returns repo's notes newer than since, oldest first, including
+// those left on other machines.
 func Notes(p paths.Paths, repo string, since time.Time) []Note {
 	var ns, out []Note
 	_ = store.ReadJSON(notesFile(p), &ns)
@@ -314,6 +320,8 @@ func Notes(p paths.Paths, repo string, since time.Time) []Note {
 			out = append(out, n)
 		}
 	}
+	out = append(out, remoteNotes(p, repo, since, time.Now())...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
 	return out
 }
 
@@ -360,6 +368,7 @@ func repoKey(repo string) string {
 
 // Peer is another live session working in the same repository.
 type Peer struct {
+	Machine string // "" for this machine
 	Session store.Session
 	Edits   []Edit  // in this repository, within Window, newest first
 	Claims  []Claim // in this repository
@@ -414,7 +423,13 @@ func Peers(p paths.Paths, repo, self string, now time.Time) []Peer {
 			out = append(out, pr)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Label() < out[j].Label() })
+	out = append(out, remotePeers(p, repo, self, now)...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Machine != out[j].Machine {
+			return out[i].Machine < out[j].Machine // this machine first
+		}
+		return out[i].Label() < out[j].Label()
+	})
 	return out
 }
 
@@ -461,6 +476,7 @@ type RepoView struct {
 // SessionView is one live session's work in a repository.
 type SessionView struct {
 	ID, Name, Who, Profile, State string
+	Machine                       string `json:",omitempty"` // "" for this machine
 	Edits                         []Edit
 	Claims                        []Claim
 }
@@ -488,13 +504,16 @@ func Overview(p paths.Paths, now time.Time) []RepoView {
 			}
 		}
 	}
+	for _, repo := range remoteRepos(p, now) {
+		repos[repo] = true
+	}
 	out := []RepoView{}
 	for repo := range repos {
 		v := RepoView{Repo: repo, Name: RepoName(repo), Notes: Notes(p, repo, now.Add(-24*time.Hour))}
 		touch := map[string]map[string]bool{}
 		branches := map[string]map[string]bool{}
 		for _, pr := range Peers(p, repo, "", now) {
-			v.Sessions = append(v.Sessions, SessionView{ID: pr.Session.ID, Name: pr.Label(), Who: pr.Who(),
+			v.Sessions = append(v.Sessions, SessionView{ID: pr.Session.ID, Name: pr.Label(), Who: pr.Who(), Machine: pr.Machine,
 				Profile: pr.Session.Profile, State: pr.Session.State, Edits: pr.Edits, Claims: pr.Claims})
 			mark := func(rel, branch string) {
 				if touch[rel] == nil {
@@ -544,4 +563,13 @@ func Overview(p paths.Paths, now time.Time) []RepoView {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// WhoWhere is the peer's account and, for a session on another machine,
+// which machine: "ana@acme.com on studio".
+func (pr Peer) WhoWhere() string {
+	if pr.Machine != "" {
+		return pr.Who() + " on " + pr.Machine
+	}
+	return pr.Who()
 }

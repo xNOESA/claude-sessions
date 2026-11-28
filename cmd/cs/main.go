@@ -10,7 +10,7 @@ import (
 	"claude-sessions/internal/report"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 const helpText = `usage: cs <command>
 
@@ -22,6 +22,7 @@ const helpText = `usage: cs <command>
   cs switch <session> <account> [--compact] [--yes] [--force]
   cs project set <key> <value> | show
   cs coord peers|claim|release|note|notes|reserve|overview   (see cs coord help)
+  cs hub serve|join|status|leave       share sessions' work between machines (see cs hub help)
   cs version
 `
 
@@ -65,6 +66,8 @@ func dispatch(args []string) int {
 			return cmdProject(p, args[1:])
 		case "coord":
 			return cmdCoord(p, args[1:])
+		case "hub":
+			return cmdHub(p, args[1:])
 		}
 	}
 	fmt.Fprint(os.Stderr, helpText)

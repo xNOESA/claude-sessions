@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"claude-sessions/internal/accounts"
+	"claude-sessions/internal/hub"
 	"claude-sessions/internal/paths"
 	"claude-sessions/internal/project"
 	"claude-sessions/internal/report"
@@ -406,6 +407,9 @@ func (r *Runner) launch(id string, resume bool, transcriptPath string, prev stor
 		return r.errf("session %s is already running under cs", short(id))
 	}
 	defer release()
+	// While a session runs here, keep this machine's work on the hub (if it
+	// joined one): only one wrapper per machine actually syncs.
+	defer hub.Start(r.P)()
 
 	w := &wrapper{r: r, id: id, root: root, settings: settings, name: o.Name, extra: o.ClaudeArgs, prompt: o.Prompt}
 	if resume && prevOrgProfile != acct.Name && !sameOrg(prevIdent, ident) {

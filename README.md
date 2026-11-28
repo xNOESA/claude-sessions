@@ -59,6 +59,8 @@ cs
 | `cs resume [session] [-a account] [--compact] [--force] [-- claude flags]` | Continue a session under any account. With no session, pick from this project's. |
 | `cs switch <session> <account> [--compact] [--yes] [--force]` | Move a running session to another account. Waits for the current turn to finish unless forced. See "Switching between organizations". |
 | `cs project show` / `cs project set <key> <value>` | Optional settings for the current project. |
+| `cs coord ...` | Sessions in the same repository coordinate. See "Sessions working in the same repository". |
+| `cs hub serve` / `join` / `status` / `leave` | Share that coordination between machines. See "Sessions on several machines". |
 
 Flags after `--` go to `claude` and are repeated every time the session is
 relaunched for a switch, so put only flags there (`-- --model opus`). Give a
@@ -186,7 +188,80 @@ branch.
 All of this is kept in `~/.claude-sessions/state/coord/`. Edits are
 recorded by a hook after each Edit, Write, MultiEdit or NotebookEdit; files
 changed another way (a script, `git checkout`) are not seen. Sessions on
-other machines are not seen either.
+other machines are seen only through a hub (next section).
+
+## Sessions on several machines
+
+With a hub, everything in the previous section also covers sessions on
+other machines: who is working in the repository, the warning before an
+edit, claims, notes and reservations. A repository is the same on two
+machines when its `origin` remote is the same, whatever its path, so every
+machine needs its own clone; a repository with no remote stays on its
+machine.
+
+On the machine that will run the hub, and leave it running:
+
+```bash
+cs hub serve
+```
+
+It joins that machine to itself and prints the command for the others
+(pass `--listen <address>:7478` to use another private address instead):
+
+```bash
+cs hub join http://100.101.102.103:7478 <token> [--machine name]
+```
+
+`cs hub status` shows the hub, the last sync and the machines on it;
+`cs hub leave` stops sharing.
+
+The hub listens on 127.0.0.1:7478 for its own machine and, as soon as the
+machine has a Tailscale address (at login, or once Tailscale is installed),
+on that address too, printing the join command then. To keep it running on
+macOS, save this as `~/Library/LaunchAgents/com.claude-sessions.hub.plist`
+(with your path to `cs`) and run
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.claude-sessions.hub.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.claude-sessions.hub</string>
+	<key>ProgramArguments</key>
+	<array><string>/Users/you/go/bin/cs</string><string>hub</string><string>serve</string></array>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>10</integer>
+	<key>StandardOutPath</key><string>/Users/you/.claude-sessions/state/hub/server.log</string>
+	<key>StandardErrorPath</key><string>/Users/you/.claude-sessions/state/hub/server.log</string>
+</dict>
+</plist>
+```
+
+After upgrading cs, restart it with
+`launchctl kickstart -k gui/$(id -u)/com.claude-sessions.hub`.
+
+How it works:
+
+- While any cs session runs on a machine, its wrapper sends the machine's
+  live work to the hub every 5 seconds and keeps the other machines' work in
+  `state/coord/remote.json`. Hooks read only that file, so they never wait on
+  the network and work inside a sandbox that has none. Work from a machine
+  that stops syncing is dropped after about a minute and a half.
+- `cs coord reserve` asks the hub, so a name is taken once across all
+  machines. Inside a sandbox the request goes through the wrapper.
+- Central and `cs coord overview` sync on their own when no session is
+  running on the machine.
+
+What crosses machines: session names, account emails, repository remotes,
+branches, file paths relative to the repository, worktree names, claims and
+notes. Never code, transcripts or logins. The hub runs no commands. Every
+request carries the hub's token (kept in `state/hub/server/token` on the hub
+and in `~/.claude-sessions/hub.json`, mode 0600, on each machine). The hub
+speaks plain HTTP: run it on a private network such as Tailscale, which
+encrypts the traffic. It refuses to listen on every interface unless given
+`--any-interface`.
 
 ## Per-project settings
 

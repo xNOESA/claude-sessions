@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"claude-sessions/internal/coord"
+	"claude-sessions/internal/hub"
 	"claude-sessions/internal/paths"
 	"claude-sessions/internal/store"
 )
@@ -31,7 +32,10 @@ func cmdCoord(p paths.Paths, args []string) int {
 	}
 	now := time.Now()
 	if args[0] == "overview" {
-		return printJSON(coord.Overview(p, now))
+		// Dashboards ask for this; with no session running here nothing else
+		// fetches the other machines' work.
+		hub.SyncIfStale(p, 15*time.Second, 2*time.Second)
+		return printJSON(coord.Overview(p, time.Now()))
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -94,7 +98,7 @@ func cmdCoord(p paths.Paths, args []string) int {
 			for _, pr := range coord.Peers(p, here.Repo, self, now) {
 				for _, e := range pr.Edits {
 					if (coord.Claim{Pattern: pat}).Matches(e.Rel) {
-						fmt.Printf("Note: %q (%s) edited %s %s (%s).\n", pr.Label(), pr.Who(), e.Rel, coord.Ago(now.Sub(e.At)), coord.Where(e))
+						fmt.Printf("Note: %q (%s) edited %s %s (%s).\n", pr.Label(), pr.WhoWhere(), e.Rel, coord.Ago(now.Sub(e.At)), coord.Where(e))
 					}
 				}
 			}
@@ -146,6 +150,21 @@ func cmdCoord(p paths.Paths, args []string) int {
 		}
 		if len(rest) != 1 {
 			return fail("usage: cs coord reserve <name>")
+		}
+		if _, joined := hub.LoadConfig(p); joined {
+			if id := coord.RepoID(here.Repo); id != "" {
+				// Shared with other machines: only the hub can say who was first.
+				r, err := hub.Reserve(p, hub.ReserveRequest{RepoID: id, Name: rest[0], Session: self, Label: label}, 10*time.Second)
+				if err != nil {
+					return fail("reserve: " + err.Error())
+				}
+				if !r.OK {
+					fmt.Fprintf(os.Stderr, "%s is taken: reserved by %q on %s %s. Try the next one.\n", rest[0], r.Holder.Label, r.Holder.Machine, coord.Ago(now.Sub(r.Holder.At)))
+					return 1
+				}
+				fmt.Printf("Reserved %s in %s, across every machine on the hub.\n", rest[0], here.Name())
+				return 0
+			}
 		}
 		ok, holder, err := coord.Reserve(p, here.Repo, rest[0], self, label, now)
 		if err != nil {
