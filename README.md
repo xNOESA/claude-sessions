@@ -57,7 +57,7 @@ cs
 | `cs account remove <name>` | Sign out and delete the account's directory. Shared history is untouched. |
 | `cs new [-a account] [-n name] [--prompt text] [-- claude flags]` | Start a session in the current directory. |
 | `cs resume [session] [-a account] [--compact] [--force] [-- claude flags]` | Continue a session under any account. With no session, pick from this project's. |
-| `cs switch <session> <account> [--compact] [--yes] [--force]` | Move a running session to another account. Waits for the current turn to finish unless forced. See "Switching between organizations". |
+| `cs switch <session> <account> [--compact] [--yes] [--force]` | Move a running session to another account. Waits for the current turn, and any background work it left running, to finish unless forced. See "Switching between organizations". |
 | `cs project show` / `cs project set <key> <value>` | Optional settings for the current project. |
 | `cs coord ...` | Sessions in the same repository coordinate. See "Sessions working in the same repository". |
 | `cs hub serve` / `join` / `status` / `leave` | Share that coordination between machines. See "Sessions on several machines". |
@@ -129,8 +129,14 @@ Sessions:
   figure can trail a running session by a few turns.
 - **TASK** is the session's own to-do list.
 - **PLAN** is the project's plan, when one is found.
-- **STATE** `unmanaged` means the session was started with plain `claude`;
-  `cs resume` picks it up.
+- **STATE** is `working` during a turn, `needs you` when it waits on you,
+  and `idle` when it's done. `background: 2 agents, 1 shell` means the turn
+  is over but work it started is still running (background agents, shell
+  commands, monitors) and will report back. It is read from the list Claude
+  Code passes to the Stop and SubagentStop hooks, so it updates when a turn
+  ends or an agent finishes, not continuously. `cs switch` waits for that
+  work too (`--force` stops it). `unmanaged` means the session was started
+  with plain `claude`; `cs resume` picks it up.
 
 Accounts, one block each, headed by the name you pass to `-a`:
 

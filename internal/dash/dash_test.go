@@ -124,13 +124,18 @@ func TestBuildStates(t *testing.T) {
 	w.lock("s-needs")
 	w.session("s-noreports", func(s *store.Session) { s.State = store.StateStarting })
 	w.lock("s-noreports")
+	w.session("s-bg", func(s *store.Session) {
+		s.State = store.StateBackground
+		s.Background = []store.BackgroundTask{{Type: "subagent"}, {Type: "subagent"}, {Type: "shell"}}
+	})
+	w.lock("s-bg")
 	w.session("s-crashed", func(s *store.Session) { s.State = store.StateWorking }) // lock gone: wrapper died
 	w.transcript("aaaa1111-0000-4000-8000-000000000001", "tasks-create-update.jsonl", real.Add(-time.Hour))
 
 	rows, _ := Build(w.p, real, false)
 	m := byID(rows)
 	want := map[string]string{
-		"s-working": "working", "s-needs": "needs you", "s-noreports": "running, no reports",
+		"s-working": "working", "s-needs": "needs you", "s-noreports": "running, no reports", "s-bg": "background: 2 agents, 1 shell",
 		"s-crashed": "ended", "aaaa1111-0000-4000-8000-000000000001": "unmanaged",
 	}
 	if len(rows) != len(want) {
@@ -142,7 +147,7 @@ func TestBuildStates(t *testing.T) {
 		}
 	}
 	for i, r := range rows {
-		if i < 3 && !r.Running || i >= 3 && r.Running {
+		if i < 4 && !r.Running || i >= 4 && r.Running {
 			t.Errorf("running sessions must come first: row %d = %+v", i, r)
 		}
 	}
