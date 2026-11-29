@@ -119,6 +119,9 @@ func Switch(p paths.Paths, ref, account string, o SwitchOpts) (string, error) {
 	if o.Force || state == store.StateIdle {
 		return "switching now", nil
 	}
+	if state == store.StateBackground {
+		return "will switch when its background work has finished (--force switches now and stops that work)", nil
+	}
 	return "will switch when the current turn finishes", nil
 }
 

@@ -78,6 +78,29 @@ func TestSwitchWaitsForIdle(t *testing.T) {
 	}
 }
 
+func TestSwitchWaitsForBackgroundWork(t *testing.T) {
+	f := newFixture(t)
+	s, _ := f.startAsync(func() int { return f.r.New(Opts{Account: "default"}) })
+	store.UpdateSession(f.p, s.ID, func(x *store.Session) {
+		x.State, x.Background = store.StateBackground, []store.BackgroundTask{{Type: "subagent", Description: "Review"}}
+	})
+	msg, err := Switch(f.p, s.ID, "work", SwitchOpts{AllowCrossOrg: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(msg, "will switch when its background work has finished") {
+		t.Errorf("message = %q", msg)
+	}
+	// Restarting claude now would stop the agent.
+	if l := f.waitLaunches(2, 2*time.Second); len(l) != 1 {
+		t.Fatalf("switched while background work was running: %v", l)
+	}
+	store.UpdateSession(f.p, s.ID, func(x *store.Session) { x.State, x.Background = store.StateIdle, nil })
+	if l := f.waitLaunches(2, 8*time.Second); len(l) != 2 || field(l[1], "PROFILE") != "work" {
+		t.Fatalf("did not switch once the work had finished: %v", l)
+	}
+}
+
 func TestSwitchForce(t *testing.T) {
 	f := newFixture(t)
 	s, _ := f.startAsync(func() int { return f.r.New(Opts{Account: "default"}) })

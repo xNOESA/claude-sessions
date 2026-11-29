@@ -66,8 +66,12 @@ const (
 	StateStarting = "starting"
 	StateWorking  = "working"
 	StateIdle     = "idle"
-	StateNeedsYou = "needs_you"
-	StateEnded    = "ended"
+	// StateBackground: the turn is over but work it started (background
+	// agents, shell commands, monitors) is still running and will report
+	// back. Like working, it is not switchable without --force.
+	StateBackground = "background"
+	StateNeedsYou   = "needs_you"
+	StateEnded      = "ended"
 )
 
 // Session is the last known state of one Claude Code session.
@@ -81,12 +85,54 @@ type Session struct {
 	StartedAt, UpdatedAt                       time.Time
 	ContextPct, CostUSD                        *float64
 	Tasks                                      TaskProgress
-	SwitchTo                                   string
-	SwitchForce                                bool
-	SwitchCompact                              bool // summarise under the old account before the switch
+	// Background is the work still in flight when the last turn ended, as
+	// Claude Code listed it to the Stop or SubagentStop hook.
+	Background    []BackgroundTask `json:",omitempty"`
+	SwitchTo      string
+	SwitchForce   bool
+	SwitchCompact bool // summarise under the old account before the switch
 	// Spans records which account the session ran under from when, so its
 	// usage can be attributed after it moves between accounts.
 	Spans []AccountSpan `json:",omitempty"`
+}
+
+// BackgroundTask is one piece of work a session left running.
+type BackgroundTask struct {
+	Type        string // shell, subagent, monitor, workflow, …
+	Description string
+	Detail      string `json:",omitempty"` // the command, agent type or workflow name
+}
+
+// BackgroundSummary says what is running, e.g. "2 agents, 1 shell".
+func BackgroundSummary(tasks []BackgroundTask) string {
+	if len(tasks) == 0 {
+		return ""
+	}
+	var order []string
+	count := map[string]int{}
+	for _, t := range tasks {
+		kind := t.Type
+		if kind == "" {
+			kind = "task"
+		}
+		if kind == "subagent" {
+			kind = "agent"
+		}
+		if count[kind] == 0 {
+			order = append(order, kind)
+		}
+		count[kind]++
+	}
+	parts := make([]string, len(order))
+	for i, k := range order {
+		n := count[k]
+		name := k
+		if n != 1 {
+			name = k + "s"
+		}
+		parts[i] = fmt.Sprintf("%d %s", n, name)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // AccountSpan marks the moment a session started running under an account.

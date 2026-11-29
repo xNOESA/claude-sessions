@@ -440,6 +440,11 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 			r.State = "working"
 		case s.State == store.StateNeedsYou:
 			r.State = "needs you"
+		case s.State == store.StateBackground:
+			r.State = "background"
+			if what := store.BackgroundSummary(s.Background); what != "" {
+				r.State += ": " + what
+			}
 		default:
 			r.State = "idle"
 		}

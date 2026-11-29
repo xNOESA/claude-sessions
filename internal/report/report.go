@@ -32,6 +32,7 @@ var hookEvents = []struct{ hook, matcher, event string }{
 	{"SessionStart", "", "session-start"},
 	{"UserPromptSubmit", "", "prompt"},
 	{"Stop", "", "stop"},
+	{"SubagentStop", "", "subagent-stop"},
 	{"Notification", "", "notification"},
 	{"SessionEnd", "", "session-end"},
 	{"TaskCreated", "", "tasks"},
@@ -93,7 +94,10 @@ type input struct {
 	// NotificationType distinguishes "waiting for your input" reminders
 	// (idle_prompt) from prompts that block the session.
 	NotificationType string `json:"notification_type"`
-	Model            struct {
+	// BackgroundTasks is the work still in flight, on Stop and SubagentStop.
+	// Nil when Claude Code doesn't send it (older versions).
+	BackgroundTasks *[]backgroundTask `json:"background_tasks"`
+	Model           struct {
 		DisplayName string `json:"display_name"`
 	} `json:"model"`
 	Cost struct {
@@ -111,6 +115,45 @@ type input struct {
 type window struct {
 	UsedPercentage float64 `json:"used_percentage"`
 	ResetsAt       float64 `json:"resets_at"`
+}
+
+type backgroundTask struct {
+	Type        string `json:"type"`
+	Description string `json:"description"`
+	Command     string `json:"command"`
+	AgentType   string `json:"agent_type"`
+	Name        string `json:"name"`
+	Server      string `json:"server"`
+	Tool        string `json:"tool"`
+}
+
+// background converts Claude Code's list (every entry is still in flight).
+func background(list []backgroundTask) []store.BackgroundTask {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]store.BackgroundTask, 0, len(list))
+	for _, t := range list {
+		detail := t.Command
+		switch {
+		case t.AgentType != "":
+			detail = t.AgentType
+		case t.Name != "":
+			detail = t.Name
+		case t.Server != "" && t.Tool != "":
+			detail = t.Server + " " + t.Tool
+		}
+		out = append(out, store.BackgroundTask{Type: t.Type, Description: clip(t.Description, 200), Detail: clip(detail, 200)})
+	}
+	return out
+}
+
+func clip(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n-1]) + "…"
 }
 
 func (w *window) toStore() *store.Window {
@@ -162,10 +205,32 @@ func Handle(p paths.Paths, event string, stdin io.Reader, stdout io.Writer, gete
 		switch event {
 		case "session-start":
 			s.State = store.StateIdle
+			s.Background = nil
 		case "prompt":
 			s.State = store.StateWorking
 		case "stop":
+			// Background work keeps going after the turn and will report
+			// back with a new turn (prompt, then stop with a fresh list).
+			s.Background = nil
+			if in.BackgroundTasks != nil {
+				s.Background = background(*in.BackgroundTasks)
+			}
 			s.State = store.StateIdle
+			if len(s.Background) > 0 {
+				s.State = store.StateBackground
+			}
+		case "subagent-stop":
+			// An agent finished: the list is fresh, but the turn state only
+			// changes between idle and background.
+			if in.BackgroundTasks == nil {
+				break
+			}
+			s.Background = background(*in.BackgroundTasks)
+			if s.State == store.StateBackground && len(s.Background) == 0 {
+				s.State = store.StateIdle
+			} else if s.State == store.StateIdle && len(s.Background) > 0 {
+				s.State = store.StateBackground
+			}
 		case "notification":
 			// The idle reminder is not a request: the session stays idle,
 			// and so stays switchable. Anything else wants the user.
@@ -174,11 +239,12 @@ func Handle(p paths.Paths, event string, stdin io.Reader, stdout io.Writer, gete
 			}
 		case "session-end":
 			s.State = store.StateEnded
+			s.Background = nil
 		}
 		if (event == "stop" || event == "tasks") && s.TranscriptPath != "" {
 			s.Tasks = transcript.Tasks(s.TranscriptPath)
 		}
-		if event == "stop" && s.SwitchTo != "" && s.WrapperPID > 0 {
+		if s.State == store.StateIdle && (event == "stop" || event == "subagent-stop") && s.SwitchTo != "" && s.WrapperPID > 0 {
 			signalPID = s.WrapperPID
 		}
 	})

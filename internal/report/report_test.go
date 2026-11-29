@@ -88,6 +88,86 @@ func TestStateTransitions(t *testing.T) {
 	}
 }
 
+// stopInput is a Stop or SubagentStop input; tasks nil leaves the field out,
+// as older Claude Code versions do.
+func stopInput(tasks []map[string]string) string {
+	m := map[string]any{"session_id": sid, "cwd": "/work/my proj"}
+	if tasks != nil {
+		m["background_tasks"] = tasks
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+func TestBackgroundWorkKeepsTheSessionBusy(t *testing.T) {
+	p, _, e := setup(t)
+	agent := map[string]string{"id": "a1", "type": "subagent", "status": "running", "description": "Review the diff", "agent_type": "Explore"}
+	shell := map[string]string{"id": "b1", "type": "shell", "status": "running", "description": "Run the tests", "command": "go test ./..."}
+	state := func(want string, n int) {
+		t.Helper()
+		s := session(t, p)
+		if s.State != want || len(s.Background) != n {
+			t.Fatalf("state %q with %d background tasks, want %q with %d (%+v)", s.State, len(s.Background), want, n, s.Background)
+		}
+	}
+	handle(p, "prompt", hookInput(""), e)
+	// The turn ends with an agent and a shell command still running.
+	handle(p, "stop", stopInput([]map[string]string{agent, shell}), e)
+	state(store.StateBackground, 2)
+	if s := session(t, p); s.Background[0] != (store.BackgroundTask{Type: "subagent", Description: "Review the diff", Detail: "Explore"}) ||
+		s.Background[1].Detail != "go test ./..." {
+		t.Errorf("tasks = %+v", s.Background)
+	}
+	if got := store.BackgroundSummary(session(t, p).Background); got != "1 agent, 1 shell" {
+		t.Errorf("summary = %q", got)
+	}
+	// The idle reminder doesn't change that.
+	handle(p, "notification", `{"session_id":"`+sid+`","notification_type":"idle_prompt"}`, e)
+	state(store.StateBackground, 2)
+	// The agent finishes; the shell is still running.
+	handle(p, "subagent-stop", stopInput([]map[string]string{shell}), e)
+	state(store.StateBackground, 1)
+	// The shell's report starts a new turn, which ends with nothing left.
+	handle(p, "prompt", hookInput(""), e)
+	state(store.StateWorking, 1)
+	handle(p, "stop", stopInput([]map[string]string{}), e)
+	state(store.StateIdle, 0)
+}
+
+func TestSubagentStopDuringATurnLeavesItWorking(t *testing.T) {
+	p, _, e := setup(t)
+	handle(p, "prompt", hookInput(""), e)
+	handle(p, "subagent-stop", stopInput([]map[string]string{}), e)
+	if s := session(t, p); s.State != store.StateWorking {
+		t.Errorf("state = %q", s.State)
+	}
+}
+
+func TestLastBackgroundAgentFinishingMakesItIdle(t *testing.T) {
+	p, _, e := setup(t)
+	handle(p, "stop", stopInput([]map[string]string{{"type": "subagent", "description": "x"}}), e)
+	handle(p, "subagent-stop", stopInput([]map[string]string{}), e)
+	if s := session(t, p); s.State != store.StateIdle || s.Background != nil {
+		t.Errorf("state %q, tasks %+v", s.State, s.Background)
+	}
+}
+
+func TestStopWithoutTheListIsIdle(t *testing.T) {
+	p, _, e := setup(t)
+	handle(p, "stop", stopInput([]map[string]string{{"type": "shell", "description": "x"}}), e)
+	// An older Claude Code: no list, so nothing is known to be running.
+	handle(p, "stop", stopInput(nil), e)
+	if s := session(t, p); s.State != store.StateIdle || s.Background != nil {
+		t.Errorf("state %q, tasks %+v", s.State, s.Background)
+	}
+	// And SubagentStop without the list changes nothing.
+	handle(p, "stop", stopInput([]map[string]string{{"type": "shell", "description": "x"}}), e)
+	handle(p, "subagent-stop", stopInput(nil), e)
+	if s := session(t, p); s.State != store.StateBackground {
+		t.Errorf("state %q", s.State)
+	}
+}
+
 func TestTasksReadFromTranscript(t *testing.T) {
 	p, _, e := setup(t)
 	tr, _ := filepath.Abs(filepath.Join("..", "transcript", "testdata", "tasks-create-update.jsonl"))
@@ -222,7 +302,7 @@ func TestInjectedSettingsShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"SessionStart": "session-start", "UserPromptSubmit": "prompt", "Stop": "stop", "Notification": "notification",
+		"SessionStart": "session-start", "UserPromptSubmit": "prompt", "Stop": "stop", "SubagentStop": "subagent-stop", "Notification": "notification",
 		"SessionEnd": "session-end", "TaskCreated": "tasks", "TaskCompleted": "tasks",
 		"PreToolUse": "editing", "PostToolUse": "edited",
 	}
