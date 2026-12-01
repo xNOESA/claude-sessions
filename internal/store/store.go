@@ -74,9 +74,13 @@ const (
 	StateEnded      = "ended"
 )
 
-// Session is the last known state of one Claude Code session.
+// AgentCodex marks a session that runs OpenAI Codex rather than Claude Code.
+const AgentCodex = "codex"
+
+// Session is the last known state of one Claude Code or Codex session.
 type Session struct {
 	ID, Name, Cwd, ProjectRoot, TranscriptPath string
+	Agent                                      string `json:",omitempty"` // "" for Claude Code, AgentCodex
 	Profile, AccountKey, Model                 string
 	Identity                                   Identity
 	State                                      string

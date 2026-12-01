@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"claude-sessions/internal/accounts"
+	"claude-sessions/internal/codex"
 	"claude-sessions/internal/paths"
 	"claude-sessions/internal/project"
 	"claude-sessions/internal/store"
@@ -38,6 +39,7 @@ const (
 // Row is one session on the dashboard.
 type Row struct {
 	ID, Project, Session, State, Account, Profile string
+	Agent                                         string // "claude" or "codex"
 	FiveHour, Week, Ctx, Task, Plan               string
 	Models                                        string // models the session used, with cost
 	FiveHourLevel, WeekLevel                      int
@@ -57,6 +59,7 @@ type Bar struct {
 // AccountRow is one registered account and its usage.
 type AccountRow struct {
 	Name, Label, Org, Plan string
+	Kind                   string // "claude" or "codex"
 	Seen                   string // how long ago the usage was read, e.g. "4m ago"
 	FiveHour, Week, Resets string
 	Level                  int
@@ -348,7 +351,7 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 		if !ok {
 			return store.Identity{}, false
 		}
-		return accounts.ResolveIdentity(a.ConfigDir), true
+		return accounts.IdentityOf(a), true
 	}
 	roots := map[string]string{}
 	rootOf := func(cwd string) string {
@@ -419,8 +422,14 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 			root = rootOf(s.Cwd)
 		}
 		pi := projOf(root)
-		r := Row{ID: s.ID, Project: filepath.Base(root), Profile: s.Profile, Running: running,
+		r := Row{ID: s.ID, Project: filepath.Base(root), Profile: s.Profile, Running: running, Agent: "claude",
 			Ctx: dash, Task: taskCell(s.Tasks), Plan: pi.plan, Models: sessionModels(info.Path)}
+		if s.Agent == store.AgentCodex {
+			r.Agent, r.Models = "codex", s.Model
+			if r.Models == "" {
+				r.Models = dash
+			}
+		}
 		if root == "" {
 			r.Project = dash
 		}
@@ -475,7 +484,7 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 			continue
 		}
 		root := rootOf(info.Cwd)
-		r := Row{ID: id, Project: filepath.Base(root), Session: info.Name, State: "unmanaged",
+		r := Row{ID: id, Project: filepath.Base(root), Session: info.Name, State: "unmanaged", Agent: "claude",
 			Account: dash, FiveHour: dash, Week: dash, Ctx: dash, Models: sessionModels(info.Path),
 			Task: taskCell(transcript.Tasks(info.Path)), Plan: projOf(root).plan}
 		if root == "" {
@@ -483,6 +492,22 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 		}
 		if r.Session == "" {
 			r.Session = shortID(id)
+		}
+		entries = append(entries, entry{r, info.ModTime, ""})
+	}
+	// Codex sessions cs did not start (plain `codex`), from the shared log store.
+	for _, info := range codex.List(p.CodexDir) {
+		if seen[info.ID] || (!all && now.Sub(info.ModTime) > recentFor) {
+			continue
+		}
+		root := rootOf(info.Cwd)
+		r := Row{ID: info.ID, Project: filepath.Base(root), Session: info.FirstPrompt, State: "unmanaged", Agent: "codex",
+			Account: dash, FiveHour: dash, Week: dash, Ctx: dash, Models: dash, Task: dash, Plan: projOf(root).plan}
+		if root == "" {
+			r.Project = dash
+		}
+		if r.Session == "" {
+			r.Session = shortID(info.ID)
 		}
 		entries = append(entries, entry{r, info.ModTime, ""})
 	}
@@ -511,7 +536,7 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 	starts := map[string][2]time.Time{}
 	defaultKey := ""
 	for _, a := range registered {
-		key := accounts.ResolveIdentity(a.ConfigDir).Key(a.Name)
+		key := accounts.IdentityOf(a).Key(a.Name)
 		u := usage[key]
 		starts[key] = [2]time.Time{windowStart(u.FiveHour, fiveHours, now), windowStart(u.SevenDay, sevenDays, now)}
 		if a.Name == paths.DefaultAccount {
@@ -522,10 +547,19 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 
 	var accts []AccountRow
 	for _, a := range registered {
-		id := accounts.ResolveIdentity(a.ConfigDir)
+		id := accounts.IdentityOf(a)
 		key := id.Key(a.Name)
 		u, have := usage[key]
-		ar := AccountRow{Name: a.Name, Label: id.Label(a.Name), Org: id.OrgName, Plan: u.Plan, Active: active[key]}
+		ar := AccountRow{Name: a.Name, Label: id.Label(a.Name), Org: id.OrgName, Plan: u.Plan, Active: active[key], Kind: "claude"}
+		if a.IsCodex() {
+			ar.Kind = "codex"
+			if ar.Plan == "" {
+				ar.Plan = id.Plan
+			}
+			if id.Known && id.Email != "" {
+				ar.Label = id.Email // the plan has its own column
+			}
+		}
 		var l5, l7 int
 		ar.FiveHour, l5 = UsageCell(u.FiveHour, u.SeenAt, now)
 		ar.Week, l7 = UsageCell(u.SevenDay, u.SeenAt, now)
@@ -561,6 +595,8 @@ func Build(p paths.Paths, now time.Time, all bool) ([]Row, []AccountRow) {
 					ar.Seen = shortAge(age) + " ago"
 				}
 			}
+		case a.IsCodex() && !have:
+			ar.Note = "usage shows once a Codex session runs on this account"
 		case !have:
 			ar.Note = "usage not seen yet"
 		case u.ProbeError != "":

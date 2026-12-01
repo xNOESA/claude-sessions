@@ -94,6 +94,12 @@ func Switch(p paths.Paths, ref, account string, o SwitchOpts) (string, error) {
 	if s.Profile == account {
 		return "", fmt.Errorf("session %s is already on account %q", short(s.ID), account)
 	}
+	if s.Agent == store.AgentCodex {
+		return "", fmt.Errorf("session %s runs Codex, which cannot change account while it runs; end it, then `cs resume %s -a %s`", short(s.ID), short(s.ID), account)
+	}
+	if a, ok := accounts.Get(p, account); ok && a.IsCodex() {
+		return "", kindError(a)
+	}
 	root := s.ProjectRoot
 	if root == "" {
 		root = project.Root(s.Cwd)
@@ -141,7 +147,7 @@ func (w *wrapper) say(format string, a ...any) {
 
 // start launches the session under acct and records the account.
 func (w *wrapper) start(l *live, acct accounts.Account, resume bool) error {
-	ident := accounts.ResolveIdentity(acct.ConfigDir)
+	ident := accounts.IdentityOf(acct)
 	_ = store.UpdateSession(w.r.P, w.id, func(s *store.Session) {
 		s.Profile, s.Identity, s.AccountKey = acct.Name, ident, ident.Key(acct.Name)
 		s.NoteAccount(s.AccountKey, time.Now())
@@ -198,7 +204,7 @@ func (w *wrapper) maybeSwitch(l *live) {
 	l.stop()
 	// Within one organization the earlier thinking stays usable, so there is
 	// nothing to gain from summarising.
-	if s.SwitchCompact && !sameOrg(accounts.ResolveIdentity(from.ConfigDir), ident) {
+	if s.SwitchCompact && !sameOrg(accounts.IdentityOf(from), ident) {
 		w.say("compacting the session under %s before the switch…", from.Name)
 		if err := w.compact(from); err != nil {
 			w.say("could not compact (%v); switching anyway", err)

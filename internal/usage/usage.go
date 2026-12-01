@@ -104,7 +104,7 @@ type answer struct {
 
 // Fetch asks Claude Code, running as the account, for its current usage.
 func Fetch(p paths.Paths, a accounts.Account) (store.Usage, error) {
-	u := store.Usage{Identity: accounts.ResolveIdentity(a.ConfigDir), Profile: a.Name}
+	u := store.Usage{Identity: accounts.IdentityOf(a), Profile: a.Name}
 
 	cmd := exec.Command(p.ClaudeBin,
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -298,7 +298,12 @@ func RefreshStale(p paths.Paths, now time.Time, maxAge time.Duration) {
 	}
 	var wg sync.WaitGroup
 	for _, a := range accounts.List(p) {
-		key := accounts.ResolveIdentity(a.ConfigDir).Key(a.Name)
+		if a.IsCodex() {
+			// Codex reports its limits in each session's log (see internal/codex);
+			// there is nothing to probe.
+			continue
+		}
+		key := accounts.IdentityOf(a).Key(a.Name)
 		prev, had := stored[key]
 		if !due(prev, had, now, maxAge) {
 			continue
