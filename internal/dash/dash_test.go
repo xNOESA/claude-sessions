@@ -244,20 +244,20 @@ func TestBuild24hWindow(t *testing.T) {
 
 func sampleRows() ([]Row, []AccountRow) {
 	return []Row{
-			{ID: "1", Project: "api", Session: "week-10 kind run with a very long descriptive name", State: "working",
-				Account: "ana.somebody@a-long-organization-name.example · Max", FiveHour: "92%", FiveHourLevel: 2, Week: "76%", WeekLevel: 1, Ctx: "48%",
-				Task: "3/5 fix the outbox relay so that it retries on conflict", Plan: "week 10/14", Level: 2, Running: true},
-			{ID: "2", Project: "site", Session: "mailer", State: "ended", Account: "bo@other.org", FiveHour: "8%", Week: "12%", Ctx: "—", Task: "—", Plan: "—"},
-		}, []AccountRow{
-			{Name: "default", Label: "ana.somebody@a-long-organization-name.example", Org: "Acme", Plan: "max", Seen: "4m ago", Active: 1,
-				FiveHour: "92%", Week: "76%", Resets: "14:10", Level: 2, Bars: []Bar{
-					{Label: "$$", Pct: 55, Detail: "$21.99 / $40.00"},
-					{Label: "5h", Pct: 92, Level: 2, Detail: "resets 3h 32m · 14:10"},
-					{Label: "7d", Pct: 76, Level: 1, Detail: "resets 1d 7h · Nov 15 03:59"},
-					{Label: "Fable", Pct: 0, Detail: "resets 6d 2h · Nov 19 23:00"},
-				}},
-			{Name: "work", Label: "bo@other.org", FiveHour: "—", Week: "—", Note: "usage not seen yet"},
-		}
+		{ID: "1", Project: "api", Session: "week-10 kind run with a very long descriptive name", State: "working",
+			Account: "ana.somebody@a-long-organization-name.example · Max", FiveHour: "92%", FiveHourLevel: 2, Week: "76%", WeekLevel: 1, Ctx: "48%",
+			Task: "3/5 fix the outbox relay so that it retries on conflict", Plan: "week 10/14", Level: 2, Running: true},
+		{ID: "2", Project: "site", Session: "mailer", State: "ended", Account: "bo@other.org", FiveHour: "8%", Week: "12%", Ctx: "—", Task: "—", Plan: "—"},
+	}, []AccountRow{
+		{Name: "default", Label: "ana.somebody@a-long-organization-name.example", Org: "Acme", Plan: "max", Seen: "4m ago", Active: 1,
+			FiveHour: "92%", Week: "76%", Resets: "14:10", Level: 2, Bars: []Bar{
+				{Label: "$$", Pct: 55, Detail: "$21.99 / $40.00"},
+				{Label: "5h", Pct: 92, Level: 2, Detail: "resets 3h 32m · 14:10"},
+				{Label: "7d", Pct: 76, Level: 1, Detail: "resets 1d 7h · Nov 15 03:59"},
+				{Label: "Fable", Pct: 0, Detail: "resets 6d 2h · Nov 19 23:00"},
+			}},
+		{Name: "work", Label: "bo@other.org", FiveHour: "—", Week: "—", Note: "usage not seen yet"},
+	}
 }
 
 func TestRenderNarrowAndPlain(t *testing.T) {
@@ -633,5 +633,49 @@ func TestOnBlackKeepsBackgroundThroughEveryLine(t *testing.T) {
 	}
 	if OnBlack("") != "" {
 		t.Error("empty input should stay empty")
+	}
+}
+
+func TestCodexRowsAndAccounts(t *testing.T) {
+	w := newWorld(t)
+	w.p.CodexDir = filepath.Join(w.d, "home", ".codex")
+	a, err := accounts.CreateKind(w.p, "oa", accounts.KindCodex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A managed Codex session (state file) and a plain `codex` one (log only).
+	managed := "0199a213-81c0-7800-8aa1-000000000001"
+	plain := "0199a213-81c0-7800-8aa1-000000000002"
+	store.UpdateSession(w.p, managed, func(s *store.Session) {
+		s.Agent, s.Profile, s.Managed, s.State, s.Model = store.AgentCodex, a.Name, true, store.StateIdle, "gpt-5-codex"
+		s.Cwd = w.d
+	})
+	day := filepath.Join(w.p.CodexDir, "sessions", "2026", "11", "14")
+	os.MkdirAll(day, 0o700)
+	log := filepath.Join(day, "rollout-2026-11-14T11-00-00-"+plain+".jsonl")
+	os.WriteFile(log, []byte(`{"timestamp":"2026-11-14T11:00:00Z","type":"session_meta","payload":{"id":"`+plain+`","cwd":"`+w.d+`"}}`+"\n"+
+		`{"timestamp":"2026-11-14T11:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"tidy the docs"}}`+"\n"), 0o600)
+	os.Chtimes(log, now.Add(-time.Hour), now.Add(-time.Hour))
+
+	rows, accts := Build(w.p, now, false)
+	byID := map[string]Row{}
+	for _, r := range rows {
+		byID[r.ID] = r
+	}
+	if r := byID[managed]; r.Agent != "codex" || r.Models != "gpt-5-codex" {
+		t.Errorf("managed row = %+v", r)
+	}
+	if r := byID[plain]; r.Agent != "codex" || r.State != "unmanaged" || r.Session != "tidy the docs" {
+		t.Errorf("plain row = %+v", r)
+	}
+	kinds := map[string]string{}
+	for _, ar := range accts {
+		kinds[ar.Name] = ar.Kind
+		if ar.Name == "oa" && !strings.Contains(ar.Note, "Codex session") {
+			t.Errorf("codex account note = %q", ar.Note)
+		}
+	}
+	if kinds["oa"] != "codex" || kinds["default"] != "claude" {
+		t.Errorf("kinds = %v", kinds)
 	}
 }

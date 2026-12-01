@@ -1,0 +1,43 @@
+#!/bin/sh
+# Stand-in for the codex CLI in tests. No network, no login.
+#   FAKE_LOG          file to append one line per launch to
+#   FAKE_EXIT_NOW     exit right after writing the turn instead of waiting
+#   FAKE_NO_ROLLOUT   never write a session log (closed before the first message)
+#   $CODEX_HOME/loggedout -> `login status` says not logged in
+home="${CODEX_HOME:-$HOME/.codex}"
+log="${FAKE_LOG:-/dev/null}"
+if [ "$1" = login ] && [ "$2" = status ]; then
+  if [ -e "$home/loggedout" ]; then echo "Not logged in"; exit 1; fi
+  echo "Logged in using ChatGPT"; exit 0
+fi
+if [ "$1" = login ] || [ "$1" = logout ]; then
+  echo "AUTH=$1|HOME=$CODEX_HOME" >> "$log"; exit 0
+fi
+now() { date -u +%Y-%m-%dT%H:%M:%S.000Z; }
+argv="$*"
+if [ "$1" = --no-daemon ]; then shift; fi
+if [ "$1" = resume ]; then
+  id="$2"
+  file=$(ls "$home"/sessions/*/*/*/rollout-*-"$id".jsonl 2>/dev/null | head -1)
+  echo "RESUME=$id|HOME=$CODEX_HOME|CWD=$(pwd)|KEY=$OPENAI_API_KEY|ARGV=$argv" >> "$log"
+else
+  id=$(uuidgen | tr 'A-Z' 'a-z')
+  day="$home/sessions/$(date +%Y/%m/%d)"
+  file="$day/rollout-$(date +%Y-%m-%dT%H-%M-%S)-$id.jsonl"
+  echo "NEW=$id|HOME=$CODEX_HOME|CWD=$(pwd)|KEY=$OPENAI_API_KEY|ARGV=$argv" >> "$log"
+  if [ -z "$FAKE_NO_ROLLOUT" ]; then
+    mkdir -p "$day"
+    printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"%s","timestamp":"%s","cwd":"%s","cli_version":"0.0.0-fake"}}\n' "$(now)" "$id" "$(now)" "$(pwd)" > "$file"
+  fi
+fi
+if [ -n "$file" ] && [ -z "$FAKE_NO_ROLLOUT" ]; then
+  {
+    printf '{"timestamp":"%s","type":"turn_context","payload":{"cwd":"%s","model":"gpt-fake"}}\n' "$(now)" "$(pwd)"
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_started","model_context_window":1000}}\n' "$(now)"
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":250},"model_context_window":1000},"rate_limits":{"limit_id":"codex","primary":{"used_percent":33,"window_minutes":300,"resets_at":%s},"secondary":{"used_percent":66,"window_minutes":10080,"resets_at":%s}}}}\n' "$(now)" "$(( $(date +%s) + 600 ))" "$(( $(date +%s) + 86400 ))"
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"ok"}}\n' "$(now)"
+  } >> "$file"
+fi
+if [ -n "$FAKE_EXIT_NOW" ]; then exit 0; fi
+trap 'echo TERM >> "$log"; exit 0' TERM HUP
+while :; do sleep 0.2; done

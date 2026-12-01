@@ -1,6 +1,7 @@
-// Package accounts manages one Claude Code config directory per account,
-// each linked to the shared store in ~/.claude. It never touches a login:
-// Claude Code keeps credentials itself.
+// Package accounts manages one config directory per account, each linked to
+// a shared store: ~/.claude for Claude Code accounts, ~/.codex for Codex
+// accounts (codex.go). It never touches a login: the tools keep credentials
+// themselves.
 package accounts
 
 import (
@@ -25,6 +26,24 @@ type Account struct {
 	Name      string
 	ConfigDir string
 	AddedAt   time.Time
+	Kind      string `json:",omitempty"` // KindClaude or KindCodex
+}
+
+// Account kinds: which tool the account signs in to.
+const (
+	KindClaude = "" // the default; stored as no kind at all
+	KindCodex  = "codex"
+)
+
+// IsCodex reports whether the account is a Codex (OpenAI) login.
+func (a Account) IsCodex() bool { return a.Kind == KindCodex }
+
+// Tool names the program the account runs, for messages.
+func (a Account) Tool() string {
+	if a.IsCodex() {
+		return "Codex"
+	}
+	return "Claude Code"
 }
 
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -79,9 +98,15 @@ func Get(p paths.Paths, name string) (Account, bool) {
 	return Account{}, false
 }
 
-// Create registers a new account, makes its config directory and links it
-// to the shared store.
-func Create(p paths.Paths, name string) (Account, error) {
+// Create registers a new Claude Code account, makes its config directory and
+// links it to the shared store.
+func Create(p paths.Paths, name string) (Account, error) { return CreateKind(p, name, KindClaude) }
+
+// CreateKind registers a new account of the given kind.
+func CreateKind(p paths.Paths, name, kind string) (Account, error) {
+	if kind != KindClaude && kind != KindCodex {
+		return Account{}, fmt.Errorf("unknown account kind %q", kind)
+	}
 	if name == paths.DefaultAccount {
 		return Account{}, fmt.Errorf("%q is reserved for the login already in %s", name, p.ClaudeDir)
 	}
@@ -92,7 +117,7 @@ func Create(p paths.Paths, name string) (Account, error) {
 	if _, ok := m[name]; ok {
 		return Account{}, fmt.Errorf("account %q already exists", name)
 	}
-	a := Account{Name: name, ConfigDir: p.AccountDir(name), AddedAt: time.Now()}
+	a := Account{Name: name, ConfigDir: p.AccountDir(name), AddedAt: time.Now(), Kind: kind}
 	if err := os.MkdirAll(a.ConfigDir, 0o700); err != nil {
 		return Account{}, err
 	}
@@ -114,6 +139,9 @@ func EnsureLinks(p paths.Paths, a Account) error {
 // directory. A private history directory is an error; anything else in the
 // way is returned as a warning, since the account still works without it.
 func CheckLinks(p paths.Paths, a Account) (warnings []string, err error) {
+	if a.IsCodex() {
+		return checkCodexLinks(p, a)
+	}
 	if a.ConfigDir == p.ClaudeDir {
 		return nil, nil
 	}
@@ -180,7 +208,15 @@ func Delete(p paths.Paths, name string) error {
 	return store.WriteJSON(p.AccountsFile(), m)
 }
 
-// ResolveIdentity reads which account a config directory is signed in to.
+// IdentityOf reads which account a registered account is signed in to.
+func IdentityOf(a Account) store.Identity {
+	if a.IsCodex() {
+		return codexIdentity(a.ConfigDir)
+	}
+	return ResolveIdentity(a.ConfigDir)
+}
+
+// ResolveIdentity reads which account a Claude Code config directory is signed in to.
 // It is the only place that knows where Claude Code records that; on any
 // failure it returns an unknown identity. It reads no credential.
 func ResolveIdentity(configDir string) store.Identity {
@@ -231,8 +267,12 @@ func ConfigEnv(p paths.Paths, a Account) (value string, set bool) {
 }
 
 // Environ returns env with CLAUDE_CONFIG_DIR set or removed for the account
-// and the credential variables in StrippedEnv removed.
+// and the credential variables in StrippedEnv removed. For a Codex account it
+// sets CODEX_HOME instead (see codexEnviron).
 func Environ(p paths.Paths, a Account, env []string) []string {
+	if a.IsCodex() {
+		return codexEnviron(a, env)
+	}
 	out := make([]string, 0, len(env)+1)
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
@@ -260,6 +300,9 @@ func isStripped(key string) bool {
 // check runs without credential variables (which would report "signed in"
 // for any profile) and gives up after a few seconds.
 func LoggedIn(p paths.Paths, a Account) bool {
+	if a.IsCodex() {
+		return codexLoggedIn(p, a)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), loggedInTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, p.ClaudeBin, "auth", "status")

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"claude-sessions/internal/accounts"
+	"claude-sessions/internal/codex"
 	"claude-sessions/internal/hub"
 	"claude-sessions/internal/paths"
 	"claude-sessions/internal/project"
@@ -32,7 +33,8 @@ type Opts struct {
 	Force                     bool
 	Compact                   bool     // summarise under the previous account before resuming in another organization
 	Prompt                    string   // first message; sent on the first launch only
-	ClaudeArgs                []string // extra claude flags; repeated on every relaunch
+	ClaudeArgs                []string // extra claude (or codex) flags; repeated on every relaunch
+	Codex                     bool     // run OpenAI Codex under a Codex account instead of Claude Code
 }
 
 // Stdio is what the session's terminal is attached to.
@@ -67,7 +69,7 @@ func OrgNotes(p paths.Paths, choices []Choice, prev store.Identity) []Choice {
 		if !ok {
 			continue
 		}
-		id := accounts.ResolveIdentity(a.ConfigDir)
+		id := accounts.IdentityOf(a)
 		switch {
 		case sameOrg(prev, id):
 			out[i].Note = "same organization"
@@ -117,6 +119,12 @@ func (r *Runner) errf(format string, a ...any) int {
 
 // New starts a new session in r.Cwd.
 func (r *Runner) New(o Opts) int {
+	if a, ok := accounts.Get(r.P, o.Account); ok && a.IsCodex() {
+		o.Codex = true // naming a Codex account is asking for Codex
+	}
+	if o.Codex {
+		return r.newCodex(o)
+	}
 	id, err := newUUID()
 	if err != nil {
 		return r.errf("%v", err)
@@ -139,7 +147,17 @@ func (r *Runner) Resume(o Opts) int {
 	if s, err := findRunning(r.P, o.SessionRef); err == nil {
 		return r.errf("session %s is already running under cs; use `cs switch %s <account>` to change its account", short(s.ID), short(s.ID))
 	}
+	if prev, ok := store.GetSession(r.P, o.SessionRef); ok && prev.Agent == store.AgentCodex {
+		return r.resumeCodex(o, prev.ID)
+	}
 	info, err := transcript.Find(r.P.ClaudeDir, o.SessionRef)
+	if errors.Is(err, transcript.ErrNotFound) {
+		if c, cerr := codex.Find(r.P.CodexDir, o.SessionRef); cerr == nil {
+			return r.resumeCodex(o, c.ID)
+		} else if errors.Is(cerr, codex.ErrAmbiguous) {
+			return r.errf("more than one session matches %q; use more of the id", o.SessionRef)
+		}
+	}
 	if errors.Is(err, transcript.ErrAmbiguous) {
 		return r.errf("more than one session matches %q; use more of the id", o.SessionRef)
 	}
@@ -205,7 +223,7 @@ func identityLookup(p paths.Paths) func(string) (store.Identity, bool) {
 		if !ok {
 			return store.Identity{}, false
 		}
-		return accounts.ResolveIdentity(a.ConfigDir), true
+		return accounts.IdentityOf(a), true
 	}
 }
 
@@ -219,7 +237,7 @@ func checkAccount(p paths.Paths, root, name string, s project.Settings) (account
 	if err := accounts.EnsureLinks(p, a); err != nil {
 		return a, store.Identity{}, err
 	}
-	id := accounts.ResolveIdentity(a.ConfigDir)
+	id := accounts.IdentityOf(a)
 	if ok, reason := project.Allowed(s, root, a.Name, id, identityLookup(p)); !ok {
 		return a, id, errors.New(reason)
 	}
@@ -228,15 +246,22 @@ func checkAccount(p paths.Paths, root, name string, s project.Settings) (account
 
 // ChooseAccount picks the account for a launch: the one asked for, else the
 // one the session last ran under, else the project's default, else ask.
+//
+// Only accounts of the session's kind are considered: Codex accounts for a
+// Codex session (o.Codex), Claude accounts otherwise.
 func ChooseAccount(p paths.Paths, root string, o Opts, prev string, s project.Settings, ask func([]Choice) string) (string, error) {
 	if o.Account != "" {
+		a, ok := accounts.Get(p, o.Account)
+		if ok && a.IsCodex() != o.Codex {
+			return "", kindError(a)
+		}
 		return o.Account, nil
 	}
 	for _, name := range []string{prev, s.DefaultAccount} {
 		if name == "" {
 			continue
 		}
-		if _, ok := accounts.Get(p, name); ok {
+		if a, ok := accounts.Get(p, name); ok && a.IsCodex() == o.Codex {
 			return name, nil
 		}
 	}
@@ -246,7 +271,10 @@ func ChooseAccount(p paths.Paths, root string, o Opts, prev string, s project.Se
 	}
 	var choices []Choice
 	for _, a := range accounts.List(p) {
-		id := accounts.ResolveIdentity(a.ConfigDir)
+		if a.IsCodex() != o.Codex {
+			continue
+		}
+		id := accounts.IdentityOf(a)
 		if ok, _ := project.Allowed(s, root, a.Name, id, identityLookup(p)); !ok {
 			continue
 		}
@@ -258,6 +286,9 @@ func ChooseAccount(p paths.Paths, root string, o Opts, prev string, s project.Se
 	}
 	switch len(choices) {
 	case 0:
+		if o.Codex {
+			return "", errors.New("no Codex account is allowed for this project; add one with `cs account add <name> --codex` (see also `cs project show`)")
+		}
 		return "", errors.New("no account is allowed for this project (see `cs project show`)")
 	case 1:
 		return choices[0].Name, nil
@@ -267,6 +298,14 @@ func ChooseAccount(p paths.Paths, root string, o Opts, prev string, s project.Se
 		return "", errors.New("no account chosen")
 	}
 	return name, nil
+}
+
+// kindError explains that an account belongs to the other tool.
+func kindError(a accounts.Account) error {
+	if a.IsCodex() {
+		return fmt.Errorf("%s is a Codex account; it runs Codex sessions only (start one with `cs new --codex -a %s`)", a.Name, a.Name)
+	}
+	return fmt.Errorf("%s is a Claude account; a Codex session needs a Codex account (add one with `cs account add <name> --codex`)", a.Name)
 }
 
 func usageText(u store.Usage, now time.Time) string {

@@ -6,21 +6,26 @@ import (
 	"path/filepath"
 )
 
-// Paths holds the three roots everything else derives from.
+// Paths holds the roots everything else derives from.
 type Paths struct {
 	Home      string // cs's own directory
 	ClaudeDir string // the shared store and the "default" account
 	ClaudeBin string // the claude executable
+	CodexDir  string // the shared store of Codex accounts (sessions, config)
+	CodexBin  string // the codex executable
 }
 
-// Resolve reads CS_HOME, CS_CLAUDE_DIR and CS_CLAUDE_BIN, falling back to
-// ~/.claude-sessions, ~/.claude and "claude".
+// Resolve reads CS_HOME, CS_CLAUDE_DIR, CS_CLAUDE_BIN, CS_CODEX_DIR and
+// CS_CODEX_BIN, falling back to ~/.claude-sessions, ~/.claude, "claude",
+// ~/.codex and "codex".
 func Resolve() Paths {
 	home, _ := os.UserHomeDir()
 	p := Paths{
 		Home:      os.Getenv("CS_HOME"),
 		ClaudeDir: os.Getenv("CS_CLAUDE_DIR"),
 		ClaudeBin: os.Getenv("CS_CLAUDE_BIN"),
+		CodexDir:  os.Getenv("CS_CODEX_DIR"),
+		CodexBin:  os.Getenv("CS_CODEX_BIN"),
 	}
 	if p.Home == "" {
 		p.Home = filepath.Join(home, ".claude-sessions")
@@ -30,6 +35,12 @@ func Resolve() Paths {
 	}
 	if p.ClaudeBin == "" {
 		p.ClaudeBin = "claude"
+	}
+	if p.CodexDir == "" {
+		p.CodexDir = filepath.Join(home, ".codex")
+	}
+	if p.CodexBin == "" {
+		p.CodexBin = "codex"
 	}
 	return p
 }

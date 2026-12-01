@@ -10,15 +10,15 @@ import (
 	"claude-sessions/internal/report"
 )
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 const helpText = `usage: cs <command>
 
   cs                         live dashboard (same as cs status)
   cs status [--once] [--json] [--all] [--no-refresh] [--no-black]
-  cs account add|login|list|remove [name]
-  cs new [-a account] [-n name] [--prompt text] [-- claude flags]
-  cs resume [session] [-a account] [--compact] [--force] [-- claude flags]
+  cs account add|login|list|remove [name] [--codex]
+  cs new [--codex] [-a account] [-n name] [--prompt text] [-- claude or codex flags]
+  cs resume [session] [-a account] [--compact] [--force] [-- claude or codex flags]
   cs switch <session> <account> [--compact] [--yes] [--force]
   cs project set <key> <value> | show
   cs coord peers|claim|release|note|notes|reserve|overview   (see cs coord help)

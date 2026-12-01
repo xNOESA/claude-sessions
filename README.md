@@ -51,11 +51,11 @@ cs
 | Command | What it does |
 | --- | --- |
 | `cs` or `cs status` | Live dashboard, drawn on a black background for contrast (`--no-black` keeps your terminal's own). `--once` prints it once, `--json` for scripts, `--all` includes sessions older than 24 hours. |
-| `cs account add <name>` | Create an account and sign in to it. |
+| `cs account add <name> [--codex]` | Create an account and sign in to it. `--codex` makes an OpenAI Codex account (see "Codex accounts"). |
 | `cs account login <name>` | Sign in again. |
 | `cs account list` | Accounts, who each is signed in as, and whether the login is current. |
 | `cs account remove <name>` | Sign out and delete the account's directory. Shared history is untouched. |
-| `cs new [-a account] [-n name] [--prompt text] [-- claude flags]` | Start a session in the current directory. |
+| `cs new [--codex] [-a account] [-n name] [--prompt text] [-- claude flags]` | Start a session in the current directory. `--codex`, or a Codex account after `-a`, starts Codex instead of Claude Code. |
 | `cs resume [session] [-a account] [--compact] [--force] [-- claude flags]` | Continue a session under any account. With no session, pick from this project's. |
 | `cs switch <session> <account> [--compact] [--yes] [--force]` | Move a running session to another account. Waits for the current turn, and any background work it left running, to finish unless forced. See "Switching between organizations". |
 | `cs project show` / `cs project set <key> <value>` | Optional settings for the current project. |
@@ -70,6 +70,40 @@ first message with `--prompt`; it is sent once. `cs` sets `--resume`,
 A session is named by its id, the start of its id, or its name. With no
 `-a`, `cs` uses the account the session last ran under, then the project's
 default, then asks.
+
+## Codex accounts
+
+`cs` also runs OpenAI's Codex CLI. `cs account add oa --codex` makes a Codex
+account: its own `CODEX_HOME` under `~/.claude-sessions/accounts/oa`, signed
+in with `codex login`, with `sessions/`, `config.toml`, `AGENTS.md`,
+`history.jsonl`, `session_index.jsonl`, `skills/` and `rules/` linked from
+`~/.codex` so every Codex account sees the same sessions and settings (the
+same idea as `~/.claude` for Claude accounts). Its login, state databases and
+background server stay its own.
+
+- `cs new --codex` (or `cs new -a oa`) starts `codex --no-daemon` under a
+  Codex account, so the session runs in that process rather than in Codex's
+  shared background server; flags after `--` go to `codex`. `cs resume <id>`
+  continues a Codex session under any Codex account (`codex resume`).
+  `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, `OPENAI_API_KEY`,
+  `OPENAI_ORGANIZATION` and `OPENAI_PROJECT` are not passed on, so the
+  account's own login is used.
+- `cs` follows the session's log in `~/.codex/sessions/` for its state
+  (working or idle), model and context, and for the 5-hour and weekly limits
+  Codex reports. Those limits are the account's usage on the dashboard; they
+  update while a Codex session runs, not from a probe. Codex doesn't log
+  approval requests, so a session waiting for one shows as working, not as
+  needing you.
+- A Codex session names itself when it writes its first log line; until then
+  `cs` shows it under a provisional id. If it closes before the first
+  message, nothing is left behind.
+- Accounts don't mix: a Codex session runs only on Codex accounts and a
+  Claude session only on Claude accounts. `cs switch` doesn't move a running
+  Codex session; end it and `cs resume <id> -a <other>`.
+- `cs coord` and background-work reporting are Claude-only.
+
+Set `CS_CODEX_DIR` and `CS_CODEX_BIN` to use another shared directory or
+`codex` executable.
 
 ## Switching between organizations
 
